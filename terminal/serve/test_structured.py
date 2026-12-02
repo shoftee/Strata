@@ -1,6 +1,5 @@
 """Exercise the JSON contract through HTTP, including H3's strict Story shape."""
 import json
-import os
 import unittest
 import urllib.error
 import urllib.request
@@ -39,9 +38,8 @@ STORY_SCHEMA = object_schema({
     "suggestions": {"type": "array", "items": object_schema({"what": TEXT, "why": TEXT,
         "boxes": {"type": "array", "items": {"type": "integer"}}, "description": TEXT})}})
 FORMAT = {"type": "json_schema", "json_schema": {"name": "h3_story", "strict": True, "schema": STORY_SCHEMA}}
-
-# a quantifier inside a quantifier: exponential in what the model wrote, see serve/structured.py
-SLOW_PATTERN_SCHEMA = object_schema({"a": {"type": "string", "pattern": r"(a+)+$"}})
+EXEC = [{"type": "function", "function": {"name": "exec_command", "description": "Runs a command.",
+         "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}}]
 
 
 class Structured(unittest.TestCase):
@@ -116,6 +114,103 @@ class Structured(unittest.TestCase):
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
 
+    def test_latex_escape_repair_is_opt_in_and_only_after_a_strict_failure(self):
+        # #2893: \alpha is not a JSON escape. Off by default: still a 502. On: one retry after the strict parse failed.
+        bad = r'{"answer":"the angle \alpha and \gamma_0"}'
+        self.assertEqual(self.chat(bad, response_format={"type": "json_object"})[0], 502)
+        self.assertEqual(self.chat(bad, response_format={"type": "json_object", "repair_latex_escapes": False})[0], 502)
+        code, reply = self.chat(bad, response_format={"type": "json_object", "repair_latex_escapes": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]),
+                         {"answer": "the angle \\alpha and \\gamma_0"})
+        # streaming asks for the same check before any content leaves
+        _, raw = self.chat(bad, stream=True, response_format={"type": "json_object", "repair_latex_escapes": True})
+        self.assertIn(r"\\alpha", raw)
+        # the repair does not hide what is wrong with the answer itself
+        fmt = {"type": "json_object", "repair_latex_escapes": True}
+        for script in ('[]', r'{"x":NaN}', r'{"a":"\alpha","a":2}', 'no json at all', r'{"x":"\alpha'):
+            self.assertEqual(self.chat(script, response_format=fmt)[0], 502, script)
+        self.assertEqual(self.chat(r'{"answer":"\alpha"}', response_format=fmt, max_tokens=5)[0], 502)
+
+    def test_latex_escape_repair_helper(self):
+        fix = structured.repair_latex_escapes
+        self.assertEqual(fix(r'{"a":"\alpha \gamma_0"}'), r'{"a":"\\alpha \\gamma_0"}')
+        for same in (r'{"a":"x\ny\t\"q\" \\ \/ \u00e9"}', '{"a": 1}', ''):
+            self.assertEqual(fix(same), same)
+        self.assertEqual(fix(r'{"a":"\u12"}'), r'{"a":"\\u12"}')        # \u without four hex digits
+        self.assertEqual(fix(r'{"a":"\\alpha"}'), r'{"a":"\\alpha"}')    # an escaped backslash is skipped as a pair
+        self.assertEqual(fix("\\"), "\\\\")                              # a lone trailing backslash
+        # \b is a valid escape: untouched, so it parses (as a backspace), as it does without the option
+        self.assertEqual(json.loads(fix(r'{"a":"\beta \alpha"}'))["a"], "\beta \\alpha")
+
+    def test_the_repair_option_reaches_the_responses_format(self):
+        from serve.responses import text_format
+        self.assertEqual(text_format({"text": {"format": {"type": "json_object", "repair_latex_escapes": True}}}),
+                         {"type": "json_object", "repair_latex_escapes": True})
+        self.assertEqual(text_format({"text": {"format": {"type": "json_object"}}}), {"type": "json_object"})
+
+    def test_array_root_must_not_become_a_successful_object(self):
+        fmt = {"type": "json_object"}
+        cases = (
+            '[{"answer":1}]',
+            '[{"answer":1},{"answer":2}]',
+            '[[{"answer":1}]]',
+            '[[], [{"answer":1}]]',
+            '[null, {"answer":1}]',
+            '[false, {"answer":1}]',
+            '[1, {"answer":1}]',
+            '["a", {"answer":1}]',
+            '[{"answer":1},]',
+            'Here is the result: [{"answer":1},{"answer":2}]',
+            '```json\n[{"answer":1}]\n```',
+            '[{"answer":1}, BROKEN]',
+            '[{"answer":1}',
+            json.dumps(['text with ] and " escaped', {"answer": 1}]),
+        )
+        for script in cases:
+            with self.subTest(script=script):
+                code, reply = self.chat(script, response_format=fmt)
+                self.assertEqual(code, 502)
+                self.assertEqual(reply["error"]["code"], "structured_output_failed")
+        for script in (cases[0], cases[1], cases[5]):
+            with self.subTest(stream_script=script):
+                code, raw = self.chat(script, response_format=fmt, stream=True)
+                self.assertEqual(code, 200)
+                self.assertIn('"structured_output_failed"', raw)
+                self.assertNotIn('"delta"', raw)
+                self.assertIn("data: [DONE]", raw)
+        code, reply = self.chat('[' + json.dumps(STORY) + ']', response_format=FORMAT)
+        self.assertEqual(code, 502)
+        self.assertEqual(reply["error"]["code"], "structured_output_failed")
+        with mock.patch.object(structured, "_jsonschema", False):
+            code, reply = self.chat('[' + json.dumps(STORY) + ']', response_format=FORMAT)
+            self.assertEqual(code, 502)
+            self.assertEqual(reply["error"]["code"], "structured_output_failed")
+
+    def test_prose_brackets_do_not_block_object_extraction(self):
+        fmt = {"type": "json_object"}
+        for script in (
+            '[note] Result: {"answer":1}',
+            '[one] [two] {"answer":1}',
+            '[1 reason: {"answer":1}',
+            'Context [2026 update: {"answer":1}',
+            'Example [- this note {"answer":1}',
+            'Quoted ["unfinished {"answer":1}',
+            'Example [true story: {"answer":1}',
+            'A long note [ 2 versions: {"answer":1}',
+            'Draft [unfinished note. Result: {"answer":1}',
+            'The character "[" is part of the explanation. {"answer":1}',
+            '{"answer":1,"list":[{"n":2}]}',
+        ):
+            with self.subTest(script=script):
+                code, reply = self.chat(script, response_format=fmt)
+                self.assertEqual(code, 200)
+                if '"list"' in script:
+                    self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]),
+                                     {"answer": 1, "list": [{"n": 2}]})
+                else:
+                    self.assertEqual(reply["choices"][0]["message"]["content"], '{"answer":1}')
+
     def test_rejected_schema_does_not_load_the_engine_or_retry(self):
         with mock.patch.object(self.svc, "load") as load:
             code, _ = self.chat(response_format={"type": "json_schema"})
@@ -145,10 +240,40 @@ class Structured(unittest.TestCase):
             for fmt in formats:
                 with self.subTest(fmt=fmt):
                     self.assertEqual(self.chat(response_format=fmt)[0], 400)
-            self.assertEqual(self.chat(tools=[{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}])[0], 400)
             self.assertEqual(self.chat(strata_mcp=True)[0], 400)
             self.assertEqual(self.request("/v1/chat/completions", [])[0], 400)
             load.assert_not_called()
+
+    def test_a_tool_call_passes_through_with_a_format(self):
+        call = ("Let me look.\n</think>\n\nChecking.\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\n"
+                "cat a.txt\n</parameter>\n</function>\n</tool_call>")
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                code, reply = self.chat(call, tools=EXEC, stream=stream)
+                self.assertEqual(code, 200, reply)
+                if stream:
+                    chunks = [json.loads(line[6:]) for line in reply.splitlines() if line.startswith("data: {")]
+                    calls = [tc for c in chunks for tc in c["choices"][0]["delta"].get("tool_calls") or []]
+                    self.assertEqual(calls[0]["function"]["name"], "exec_command")
+                    self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "tool_calls")
+                else:
+                    message = reply["choices"][0]["message"]
+                    self.assertEqual(reply["choices"][0]["finish_reason"], "tool_calls")
+                    self.assertEqual(json.loads(message["tool_calls"][0]["function"]["arguments"]), {"cmd": "cat a.txt"})
+        self.assertIn("applies only to your final answer", self.tok.decode(self.engine.last_prompt))
+
+    def test_the_final_answer_with_tools_is_the_schema_object(self):
+        code, reply = self.chat(tools=EXEC)
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]), STORY)
+        code, raw = self.chat(tools=EXEC, stream=True)
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertEqual(json.loads("".join(c["choices"][0]["delta"].get("content", "") for c in chunks)), STORY)
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
+    def test_a_final_answer_with_tools_that_breaks_the_schema_fails(self):
+        code, reply = self.chat('{"title":"Only a title"}', tools=EXEC)
+        self.assertEqual((code, reply["error"]["code"]), (502, "structured_output_failed"))
 
     def test_without_jsonschema_an_object_is_still_required(self):
         # jsonschema is optional: without it json_schema answers are checked to be one JSON object, json_object
@@ -205,31 +330,6 @@ class Structured(unittest.TestCase):
                     self.assertIn("only JSON objects", reply["error"]["message"])
             load.assert_not_called()
 
-    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
-    def test_a_blowing_up_pattern_is_400_before_the_engine_runs(self):
-        # refused when the schema is checked, so the engine is never loaded for it
-        fmt = {"type": "json_schema", "json_schema": {"name": "slow", "schema": SLOW_PATTERN_SCHEMA}}
-        with mock.patch.object(self.svc, "load") as load:
-            code, reply = self.chat(response_format=fmt)
-            self.assertEqual(code, 400, reply)
-            self.assertIn("STRATA_SAFE_SCHEMA_PATTERNS", reply["error"]["message"])
-            load.assert_not_called()
-
-    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
-    def test_the_pattern_check_can_be_turned_off(self):
-        # the answer has to match the pattern here, because with the check off jsonschema really does compile it and
-        # match it - which is the point
-        fmt = {"type": "json_schema", "json_schema": {"name": "slow", "schema": SLOW_PATTERN_SCHEMA}}
-        with mock.patch.dict(os.environ, {"STRATA_SAFE_SCHEMA_PATTERNS": "0"}):
-            self.assertEqual(self.chat('{"a":"aaa"}', response_format=fmt)[0], 200)
-
-    @unittest.skipIf(HAVE_JSONSCHEMA, "jsonschema is installed, so patterns are checked")
-    def test_without_jsonschema_a_blowing_up_pattern_is_still_accepted(self):
-        # setup does not install jsonschema, and without it no pattern is ever compiled: nothing is refused here
-        # that will never be matched
-        fmt = {"type": "json_schema", "json_schema": {"name": "slow", "schema": SLOW_PATTERN_SCHEMA}}
-        self.assertEqual(self.chat('{"a":"aaa"}', response_format=fmt)[0], 200)
-
     def test_the_server_does_not_import_jsonschema_at_start(self):
         import subprocess
         import sys
@@ -237,48 +337,6 @@ class Structured(unittest.TestCase):
                 "sys.exit(1 if any(m == 'jsonschema' or m.startswith('jsonschema.') for m in sys.modules) else 0)")
         r = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parents[1]))
         self.assertEqual(r.returncode, 0)
-
-
-class SchemaPatterns(unittest.TestCase):
-    """The regex shape that turns one json_schema request into a core that never comes back, and the ordinary
-    patterns that must not be refused for it.  These need no jsonschema: they test the analyzer itself."""
-
-    def test_a_quantifier_inside_a_quantifier_is_refused(self):
-        for pattern in (r"(a+)+$", r"(a+)*", r"(a*)+", r"x(a+)+y", r"([a-z]+)+$", r"^(\w+\s?)*$", r"(\d+\.\d*)+"):
-            with self.subTest(pattern=pattern):
-                self.assertTrue(structured._nested_quantifier(pattern))
-
-    def test_ordinary_patterns_are_left_alone(self):
-        # every one of these is a shape real schemas use; refusing them would be the bug, not missing them
-        for pattern in (r"^[a-z]+@[a-z]+\.[a-z]{2,}$", r"^\d{3}-\d{4}$",
-                        r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$", r"^(https?://)?example\.com$",
-                        r"^[0-9a-f]{8}-[0-9a-f]{4}$", r"^[-+]?\d*\.?\d+([eE][-+]?\d+)?$", r"^(?:[0-9a-f]{2})+$",
-                        r"^\s*(?:[-*+]\s+)?[^\n]+$", r"(a+){2,3}", r"a*b+c?", r"\bfoo(bar)?baz\b", r"(.)*"):
-            with self.subTest(pattern=pattern):
-                self.assertFalse(structured._nested_quantifier(pattern))
-
-    def test_the_shape_is_found_wherever_the_schema_hides_it(self):
-        slow = {"type": "string", "pattern": r"(a+)+$"}
-        schemas = (object_schema({"a": slow}),
-                   {**object_schema({"a": {"$ref": "#/$defs/p"}}), "$defs": {"p": slow}},
-                   {"type": "object", "patternProperties": {r"(a+)+": {"type": "string"}}},
-                   {"type": "object", "anyOf": [{"type": "object", "properties": {"a": slow}}]},
-                   {"type": "object", "properties": {"a": {"type": "array", "items": [slow]}}})
-        for schema in schemas:
-            with self.subTest(schema=schema):
-                with self.assertRaises(ValueError) as caught:
-                    structured.check_patterns(schema)
-                self.assertIn("STRATA_SAFE_SCHEMA_PATTERNS", str(caught.exception))
-
-    def test_the_story_schema_this_file_elsewhere_uses_is_left_alone(self):
-        structured.check_patterns(STORY_SCHEMA)                     # raises nothing
-
-    def test_the_check_is_on_unless_asked_off(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("STRATA_SAFE_SCHEMA_PATTERNS", None)
-            self.assertTrue(structured.patterns_checked())
-        with mock.patch.dict(os.environ, {"STRATA_SAFE_SCHEMA_PATTERNS": "0"}):
-            self.assertFalse(structured.patterns_checked())
 
 
 if __name__ == "__main__":

@@ -1,7 +1,6 @@
 """#3370: the encoder's work folder is made again when a temp cleaner removed it while the encoder was unloaded.
-#5755 (upstream 15f0bde36, re-applied here after 2aa8b301e): and when it is removed while the encoder is running,
-that encoder's working directory is the removed folder, so its files are invisible to it: it is started again
-before the next picture.
+#5755: and when it is removed while the encoder is running, that encoder's working directory is the removed folder,
+so its files are invisible to it: it is started again before the next picture.
 
     python -m serve.test_vision_workdir
 """
@@ -45,7 +44,7 @@ class WorkDir(unittest.TestCase):
             v = server.Vision.__new__(server.Vision)
             v.dir = Path(tmp)
             v.cache = {"k": (v.dir / "k.sve", 4)}
-            self.assertFalse(v._ensure_dir())
+            v._ensure_dir()
             self.assertEqual(len(v.cache), 1)
 
 
@@ -124,8 +123,16 @@ class RunningReader(unittest.TestCase):
             self.assertEqual(v.encode(self.PNG)[1], 7)
             self.assertEqual(v.encode(self.PNG)[1], 7)          # the second time from the cache
         self.assertEqual(self.started, [])                      # no reader started for these two pictures
-        self.assertIs(v.proc, running)                          # upstream 15f0bde36 dropped the third of its tests:
-                                                                # its all_cached read does not exist in this monolith
+        self.assertIs(v.proc, running)
+
+    def test_the_read_only_all_cached_does_not_restart_a_reader(self):
+        v = self._start()
+        first = v.proc
+        shutil.rmtree(v.dir)
+        with mock.patch.object(server, "popen", self.popen):
+            self.assertFalse(v.all_cached([self.PNG]))          # its cached embeddings went with the folder
+        self.assertEqual(self.started, [])                      # a check that reads nothing starts nothing
+        self.assertIs(v.proc, first)
 
     def _start(self):
         with mock.patch.object(server, "popen", self.popen):

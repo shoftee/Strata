@@ -50,7 +50,7 @@ async function copyText(text, btn) {
     use.setAttribute("href", `${SPRITE}#i-check`);
     setTimeout(() => use.setAttribute("href", `${SPRITE}#i-copy`), 1500);
   }
-  toast("success", "Copied to clipboard", "", 1800);
+  toast("success", tr("toast.copied", "Copied to clipboard"), "", 1800);
 }
 
 // ------------------------------------------------------------------ theme and tabs
@@ -60,6 +60,7 @@ function setTheme(t, save) {
   if (save) try { localStorage.setItem("strata.theme", t); } catch (e) { /* ignore */ }
   $("theme-icon").setAttribute("href", `${SPRITE}#i-${t === "dark" ? "sun" : "moon"}`);
   $("dark-toggle").setAttribute("aria-checked", String(t === "dark"));
+  refreshPreviews();                                  // the preview frames carry the page's colours
 }
 const flipTheme = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
 $("theme-btn").onclick = flipTheme;
@@ -72,10 +73,13 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
 });
 
 let tab = "chat";
+const bootHash = location.hash;                       // the tab asked for in the address, kept for a tab that shows later (Experts)
 function showTab(name) {
-  tab = ["chat", "images", "monitor", "about"].includes(name) ? name : "chat";
+  tab = ["chat", "images", "monitor", "experts", "about"].includes(name) ? name : "chat";
+  if (tab === "experts" && $("tab-btn-experts").hidden) tab = "chat";          // only when the model saves its expert profile (#5723)
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-  for (const v of ["chat", "images", "monitor", "about"]) $(`view-${v}`).hidden = v !== tab;
+  for (const v of ["chat", "images", "monitor", "experts", "about"]) $(`view-${v}`).hidden = v !== tab;
+  if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();
   if (tab === "images") $("img-prompt").focus();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);
   if (tab === "chat") $("input").focus();
@@ -106,15 +110,48 @@ function saveApiKey(notify = false) {
 $("api-key").oninput = () => saveApiKey();
 $("api-key").onchange = () => saveApiKey(true);
 
-let health = {model: "strata", images: false, max_context: 0};
+let health = {model: "strata", family: null, images: false, max_context: 0};
+function thinkingForFamily(v, family = health && health.family) {
+  if (family === "hy4") {
+    if (v === "none" || v === "no_think" || v === "off") return "none";
+    if (v === "max" || v === "xhigh") return "max";
+    return "high";
+  }
+  if (family === "inkling2") return v === "max" ? "high" : (v || "low");     // the model's own levels: none (0), low (0.2), medium (0.7), high (0.9)
+  return v === "max" ? "high" : (v || "high");
+}
+function syncThinkingUI() {
+  const fam = health && health.family;
+  const isHy4 = fam === "hy4";
+  if ($("thinking-field")) $("thinking-field").hidden = false;
+  if ($("show-thinking-row")) $("show-thinking-row").hidden = false;
+  const seg = $("s-thinking");
+  if (seg) {
+    seg.classList.toggle("seg--3", isHy4);
+    for (const b of seg.children) {
+      const v = b.dataset.v;
+      if (v === "low" || v === "medium") b.hidden = isHy4;
+      else if (v === "max") b.hidden = !isHy4;
+    }
+  }
+}
+// the texts that depend on what this server offers: the empty chat's line and the attach button's hint
+function renderEmptyChat() {
+  $("attach-btn").title = health.images ? tr("composer.attachPictures", "Attach a text file or a picture (or drop it here)")
+                                        : tr("composer.attach", "Attach a text file (or drop it here). Pictures are not available with this model.");
+  $("chat-empty-sub").textContent = tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
+}
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
-    $("attach-btn").title = health.images ? "Attach a text file or a picture (or drop it here)"
-                                          : "Attach a text file (or drop it here)";
-    $("chat-empty-sub").textContent = `${health.model} runs on this PC. Nothing leaves it.`;
+    // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
+    if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
+    renderEmptyChat();
+    syncThinkingUI();
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
+    StrataExperts.init({headers, timeStr});
+    StrataExperts.probe().then((on) => { $("tab-btn-experts").hidden = !on; if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });
   } catch (e) {
     setTimeout(loadHealth, 2000);
   }
@@ -122,8 +159,11 @@ async function loadHealth() {
 
 // ------------------------------------------------------------------ Monitor
 const METRICS = [
+  {key: "model", label: "Model", icon: "info", unit: ""},
   {key: "speed", label: "Speed", icon: "gauge", unit: "t/s", series: "tok_s"},
-  {key: "gpu", label: "GPU load", icon: "gpu", unit: "%", series: "gpu_util", max: 100},
+  // #5484: what the load is (NVML, amdgpu and the Mac report time busy, not compute in use)
+  {key: "gpu", label: "GPU load", icon: "gpu", unit: "%", series: "gpu_util", max: 100,
+   hint: "Share of the time the GPU had work to do. It does not say how much of its compute is in use."},
   {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used"},
   {key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
   {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
@@ -132,20 +172,20 @@ const METRICS = [
   {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
-  <div class="st-card metric-card"><div class="st-metric">
-    <span class="st-metric__label">${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
+  <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
+    <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
     ${m.key === "speed" ? `<div class="speed-values">
-      <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span></div>
-      <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span></div>
-    </div>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
-    <span class="st-metric__sub" id="ms-${m.key}"></span>`}
-    <svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
+      <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span><span class="st-metric__sub speed-range" id="sr-speed"></span></div>
+      <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span><span class="st-metric__sub speed-range" id="sr-prefill"></span></div>
+    </div>` : m.key === "model" ? `<span class="st-metric__value model-card__name" id="mv-model">–</span>
+    <span class="st-metric__sub" id="ms-model"></span>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
+    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
+    ${m.key === "model" ? `<div class="model-card__facts" id="model-facts"></div>` : `<svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
       <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
       stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
       ${m.key === "speed" ? `<g id="sp-prefill" class="speed-prefill"><path class="area" fill="currentColor" opacity=".12"/>
-        <path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"
-        stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>
-  </div></div>`).join("");
+      <path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"
+      stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>`}</div></div>`).join("");
 
 function spark(id, values, max) {
   const svg = $(id);
@@ -157,77 +197,215 @@ function spark(id, values, max) {
   svg.querySelector(".line").setAttribute("d", line);
   svg.querySelector(".area").setAttribute("d", `${line}L100,32L0,32Z`);
 }
-function setMetric(key, value, unit, sub) {
+function setMetric(key, value, unit, sub, why) {
   $(`mv-${key}`).innerHTML = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
   $(`ms-${key}`).textContent = sub || "";
+  // why a card has no reading (the server's gpu_note), on its line and as its tooltip (#5457)
+  $(`ms-${key}`).title = why || "";
 }
 
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
+let metricsEpoch = 0;
+// After Load or Unload returns, a poll that started earlier can still say the opposite. Hold the POST's state until a later
+// poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
+let metricsHold = null;
 let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps (issue #35)
-// keep the multi-slot view (the header pills and the monitor's slot rows) briefly after running drops below 2, so a
-// request ending and the next starting does not flicker the view back to single
-const MULTI_HOLD_MS = 2000;
-let lastMultiAt = 0;
+function metricsAgree(live, state) {
+  const s = (live && live.state) || "";
+  if (state === "unloaded") return s === "unloaded";
+  return s !== "" && s !== "unloaded";
+}
+// #7063: the 401 messages say where the key comes from, in one more sentence
+const keyFrom = () => tr("toast.keyFrom", "That is the key the server was started with: --api-key, STRATA_API_KEY, the run config's api_key, or the sk-strata- key that strata launch made when sharing beyond this computer.");
 async function poll() {
+  const epoch = ++metricsEpoch;
   try {
     const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
     if (r.status === 401) {
-      setPill("error", "API key needed");
-      if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "This server needs a key: add it under About > Settings.", 6000); }
+      setPill("error", tr("pill.keyNeeded", "API key needed"));
+      if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + keyFrom(), 12000); }
     } else if (r.ok) {
-      lastMetrics = await r.json();
+      const m = await r.json();
+      if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
+        setTimeout(poll, 1000);
+        return;
+      }
+      if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
+      lastMetrics = m;
       metricsFailures = 0;
       render(lastMetrics);
     } else {
       throw new Error(`HTTP ${r.status}`);
     }
   } catch (e) {
-    if (++metricsFailures === 3) setPill("error", "Server not reachable");
+    if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
   }
   if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
   setTimeout(poll, 1000);
 }
 
-const pillHtml = (state, text) =>
-  `<span class="st-pill" data-state="${state === "error" ? "queued" : state}"><span class="st-pill__dot"></span><span class="st-pill__text">${esc(text)}</span></span>`;
-
-function setPill(state, text) { $("pills").innerHTML = pillHtml(state, text); }
-
-function singleSlot(live) {
-  return (live.slots || []).find((s) => s.state !== "idle") || null;
+function setPill(state, text) {
+  $("pill").dataset.state = state === "error" ? "queued" : state;
+  $("pill-text").textContent = text;
+  // a poll re-sets the sentence every second; refit only when its text changed
+  if (text !== lastPillText) { lastPillText = text; fitHeader(); }
 }
+let lastPillText = null;
+// The pill's sentence is the first thing the header row can spare when it runs out of room.
+function fitHeader() {
+  const header = document.querySelector(".st-header");
+  if (!header) return;
+  header.classList.remove("st-header--clip");
+  if (header.scrollWidth > header.clientWidth) header.classList.add("st-header--clip");
+}
+window.addEventListener("resize", fitHeader);
 
-// the header pills: one per running slot when several requests run together, one for the whole engine otherwise
-function renderPills(live, multi) {
-  if (multi) {
-    const pills = (live.slots || []).filter((s) => s.state !== "idle").map((s) => s.state === "reading"
-      ? pillHtml("reading", `Reading prompt${s.prompt_tokens ? ` · ${Math.round((100 * (s.prompt_read || 0)) / s.prompt_tokens)}%` : ""}`)
-      : pillHtml("decoding", `${s.phase ? s.phase[0].toUpperCase() + s.phase.slice(1) : "Decoding"}${s.tok_s ? ` · ${fmt(s.tok_s, 1)} tok/s` : ""}`));
-    if (live.queued > 0) pills.push(pillHtml("queued", `${live.queued} queued`));
-    $("pills").innerHTML = pills.join("") || pillHtml("idle", "Idle");
+// ------------------------------------------------------------------ Load / Unload (POST /load, /unload: the header button)
+// Metrics stay "unloaded" until the engine is READY, so a turn or an image job on this page has to paint Loading itself.
+// modelOp covers the button's own POST, which returns before the next poll can agree.
+let modelOp = null;
+let imageBusy = false;
+function pageBusy() { return busy != null || imageBusy; }
+// "generating an image" is the job a refresh can see. imageBusy is this page's POST before that phase is published. A chat
+// phase already on the metrics wins, because Stop still stops that reply.
+function imageLive(live) {
+  if (live && live.phase === "generating an image") return true;
+  const state = live && live.state;
+  if (state === "reading" || state === "generating") return false;
+  return imageBusy;
+}
+function paintLive() { if (lastMetrics) render(lastMetrics); }
+function turnBlocksUnload(live) {
+  const state = (live && live.state) || "";
+  return pageBusy() || state === "reading" || state === "generating" || (live && live.queued > 0);
+}
+function setModelButton(text, title, disabled) {
+  const btn = $("unload-btn");
+  btn.textContent = text; btn.title = title; btn.disabled = disabled;
+  fitHeader();
+}
+function modelButton(live) {
+  if (modelOp === "load") return setModelButton(tr("model.loading", "Loading…"), tr("model.loadingTitle", "The model is loading"), true);
+  if (modelOp === "unload") return setModelButton(tr("model.unloading", "Unloading…"), tr("model.unloadingTitle", "The model is unloading"), true);
+  const state = (live && live.state) || "";
+  const metricsBusy = state === "reading" || state === "generating" || (live && live.queued > 0);
+  const imageNow = imageLive(live);
+  const unload = tr("model.unload", "Unload");
+  if (state === "unloaded") {
+    if (imageNow) return setModelButton(tr("model.loading", "Loading…"), tr("model.imageLoading", "An image is already loading the model"), true);
+    if (pageBusy()) return setModelButton(tr("model.loading", "Loading…"), tr("model.replyLoading", "A reply is already loading the model"), true);
+    return setModelButton(tr("model.load", "Load"), tr("model.loadTitle", "Load the model now. A message also loads it."), false);
+  }
+  if (imageNow) return setModelButton(unload, tr("model.imageBusy", "An image is generating. It finishes on its own."), true);
+  if (!state) return setModelButton("…", tr("model.waiting", "Waiting for the server"), true);
+  if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
+  return setModelButton(unload, tr("model.unloadTitle", "Unload the model and free the GPU"), false);
+}
+$("unload-btn").onclick = async () => {
+  if (modelOp) return;
+  const live = (lastMetrics && lastMetrics.live) || {};
+  const loading = live.state === "unloaded";
+  const busyCopy = (sample, stillLoading) => stillLoading
+    ? (imageLive(sample) ? tr("model.imageLoadingDot", "An image is already loading the model.") : tr("model.replyLoadingDot", "A reply is already loading the model."))
+    : (imageLive(sample) ? tr("model.imageBusy", "An image is generating. It finishes on its own.") : tr("model.stopFirstDot", "Stop the reply, then unload."));
+  if (loading ? pageBusy() : turnBlocksUnload(live)) {
+    toast("warn", tr("model.busy", "Model is busy"), busyCopy(live, loading));
     return;
   }
-  const s = singleSlot(live);
-  if (!s) {
-    setPill("idle", "Idle");
-  } else if (s.state === "reading") {
-    const pct = s.prompt_tokens ? Math.round((100 * (s.prompt_read || 0)) / s.prompt_tokens) : null;
-    setPill("reading", pct != null ? `Reading prompt · ${pct}%` : "Reading prompt");
-  } else {
-    setPill("decoding", `Decoding · ${fmt(s.tok_s, 1)} tok/s`);
+  if (!loading && !confirm(tr("model.confirmUnload", "Unload the model and free the GPU? Load, or the next message, brings it back."))) return;
+  // confirm() blocks the poll. Yield so a sample that arrived during the dialog is applied. A confirmed Unload stays an unload.
+  if (!loading) {
+    modelOp = "unload";
+    modelButton(live);
+    await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  if (live.queued > 0) setPill("queued", `${live.queued} queued`);
-}
+  const now = (lastMetrics && lastMetrics.live) || {};
+  const loadingNow = loading;
+  if (loadingNow ? pageBusy() : turnBlocksUnload(now)) {
+    modelOp = null;
+    if (lastMetrics) render(lastMetrics); else modelButton(now);
+    toast("warn", tr("model.busy", "Model is busy"), busyCopy(now, loadingNow));
+    return;
+  }
+  modelOp = loadingNow ? "load" : "unload";
+  modelButton(now);
+  if (loadingNow) toast("info", tr("model.loadingToast", "Loading the model"), tr("model.fewMinutes", "This can take a few minutes."));
+  const remember = (state) => {
+    if (!lastMetrics) lastMetrics = {};
+    lastMetrics.live = Object.assign({}, lastMetrics.live, {state, queued: 0});
+    metricsHold = {state, after: metricsEpoch};
+  };
+  try {
+    const r = await fetch(loadingNow ? "load" : "unload", {method: "POST", headers: headers(true), body: "{}"});
+    let body = {};
+    try { body = await r.json(); } catch (e) { /* the connection dropped */ }
+    const status = body.status || "";
+    const msg = (body.error && body.error.message) ||
+                (r.status === 401 ? tr("toast.keyAbout2", "API key needed: add it under About > Settings.") + " " + keyFrom() : tr("toast.httpAnswer", "The server answered HTTP {code}.", {code: r.status}));
+    const failTitle = loadingNow ? tr("model.loadFailed", "Load failed") : tr("model.unloadFailed", "Unload failed");
+    if (loadingNow) {
+      if (r.ok && status === "loaded") {
+        remember("idle");
+        toast("success", tr("model.loaded", "Model loaded"), tr("model.gpuInUse", "The GPU is in use."));
+      } else {
+        toast("error", failTitle, msg);
+      }
+    } else if (status === "unloaded" || status === "not loaded") {
+      remember("unloaded");
+      toast(status === "unloaded" ? "success" : "info",
+            status === "unloaded" ? tr("model.unloaded", "Model unloaded") : tr("model.alreadyUnloaded", "Already unloaded"),
+            tr("model.gpuFree", "The GPU is free. Load, or the next message, brings it back."));
+    } else if (r.status === 409 || status === "busy") {
+      let sample = (lastMetrics && lastMetrics.live) || {};
+      try {
+        const mr = await fetch("metrics", {headers: headers()});
+        if (mr.ok) {
+          const m = await mr.json();
+          if (m && m.live) { sample = m.live; lastMetrics = m; }
+        }
+      } catch (e) { /* the 409 body has no phase */ }
+      toast("warn", tr("model.busy", "Model is busy"), imageLive(sample)
+        ? tr("model.imageBusy", "An image is generating. It finishes on its own.") : tr("model.stopFirstDot", "Stop the reply, then unload."));
+    } else if (status === "unsupported") {
+      toast("error", tr("model.unsupported", "Unload is not available"), "");
+    } else {
+      toast("error", failTitle, msg);
+    }
+  } catch (e) {
+    toast("error", loadingNow ? tr("model.loadFailed", "Load failed") : tr("model.unloadFailed", "Unload failed"), tr("model.noAnswer", "The server did not answer."));
+  } finally {
+    modelOp = null;
+    if (lastMetrics) render(lastMetrics); else modelButton({});
+  }
+};
 
 function render(m) {
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
   const last = (m.requests || [])[0];
-  // the header pill(s): one per running slot when several run together, held briefly so a turn boundary does not flicker
-  const nowMs = Date.now();
-  if ((live.running || 0) >= 2) lastMultiAt = nowMs;
-  const multi = (live.running || 0) >= 2 || nowMs - lastMultiAt < MULTI_HOLD_MS;
-  renderPills(live, multi);
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.memory, multi);
+  // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
+  // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image POST in that window is still a load.
+  const localLoad = live.state === "unloaded" && (busy != null || imageBusy);
+  if (modelOp === "load") {
+    setPill("idle", tr("model.loading", "Loading…"));
+  } else if (modelOp === "unload") {
+    setPill("idle", tr("model.unloading", "Unloading…"));
+  } else if (localLoad) {
+    setPill("idle", tr("model.loading", "Loading…"));
+  } else if (imageLive(live)) {
+    setPill("reading", tr("pill.image", "Generating image…"));
+  } else if (live.state === "reading") {
+    const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
+    setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
+  } else if (live.state === "generating") {
+    setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}));
+  } else if (live.state === "unloaded") {
+    setPill("idle", tr("pill.unloaded", "Unloaded"));
+  } else {
+    setPill("idle", tr("pill.idle", "Idle"));
+  }
+  modelButton(live);
+  if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -247,25 +425,9 @@ function renderConvCache(c) {
   if (c.enabled) {
     $("cc-slots-text").textContent = `${fmt(c.parked)} / ${fmt(c.slots)}`;
     $("cc-slots-bar").style.width = pct(c.parked, c.slots);
-    const budget = c.budget_bytes || c.budget_mib * 1048576;
-    // used | free | what the engine's own RAM measurement says it cannot fill (the red part at the right end:
-    // a snapshot bigger than the free RAM beside --conversation-cache-min-free-mib is refused parking)
-    const blocked = c.blocked_bytes || 0;
-    $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB${blocked ? ` · ${gb(blocked)} GB unusable` : ""}`;
+    const budget = c.budget_mib * 1048576;
+    $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
     $("cc-mem-bar").style.width = pct(c.bytes, budget);
-    const seg = $("cc-mem-block");
-    seg.hidden = !blocked;
-    seg.style.width = pct(blocked, budget);
-    seg.setAttribute("aria-label", blocked ? `Unusable budget: ${gb(blocked)} GB of ${gb(budget)} GB` : "");
-    if (blocked) seg.dataset.tip = tipHtml("Budget the RAM guard blocks", [
-      ["Parked now", `${gb(c.bytes)} GB`],
-      ["Free RAM the engine measured", `${gb(c.ram_available_bytes)} GB (${c.ram_source || "unknown source"})`],
-      ["Kept in reserve", `${gb(c.ram_floor_bytes)} GB`],
-      ["This budget can still take", `${gb(c.free_bytes)} GB`],
-      ["Measured", since(c.ram_at)],
-    ], "A conversation parks only if its snapshot fits beside the reserved RAM, so everything the budget offers " +
-       "beyond that is space no conversation can use while the host is this full - those conversations read their " +
-       "prompt again. Lower --conversation-cache-min-free-mib or free RAM to shrink the red part.");
   }
   $("cc-sum").textContent = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
   const share = c.prompt_tokens ? ` (${fmt((100 * c.reused_tokens) / c.prompt_tokens)}% of all prompt tokens)` : "";
@@ -274,12 +436,10 @@ function renderConvCache(c) {
     ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
     ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
     ["Parked / restored", c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}` : null],
-    ["RAM still parkable", c.ram_available_bytes != null
-      ? `${gb(Math.max(0, c.ram_available_bytes - (c.ram_floor_bytes || 0)))} GB beside ${gb(c.ram_floor_bytes)} GB reserve, ${since(c.ram_at)}` : null],
     ["Last switch", c.enabled ? event : null],
   ]);
   $("cc-note").textContent = c.enabled
-    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full. The red part at the end of the memory bar is budget the engine measured it cannot fill: a conversation parks only if its snapshot fits beside --conversation-cache-min-free-mib of free RAM."
+    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
     : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
 }
 
@@ -292,253 +452,254 @@ function renderTotals(t) {
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
          `${fmt(t.output_tokens)} written${oSpeed}`;
 }
-// ------------------------------------------------------------------ Monitor: memory breakdown + per-slot views
-// one hue per memory type (the --st-mem-* colours in app.css); a segment's kind picks its colour and tooltip
-const MEM_COLOR = {experts: "experts", gpu: "gpu", engine: "engine", conv: "conv", slotres: "slotres",
-                   vision: "vision", server: "server", system: "system", expertcache: "experts", slots: "gpu",
-                   // red and grey, as the System RAM bar uses for the same two things
-                   visiongpu: "engine", othergpu: "system"};
-const memColor = (kind) => `var(--st-mem-${MEM_COLOR[kind] || "system"})`;
-const bytesStr = (b) => (b == null ? "–" : `${gb(b, 2)} GB`);
-// a tooltip's inner HTML: a bold head, label/value rows, an optional note (values are already display strings)
-function tipHtml(head, rows, note) {
-  return `<div class="tip-head">${esc(head)}</div>` +
-    (rows || []).filter((r) => r && r[1] != null).map(([a, b]) => `<div class="tip-row"><span>${esc(a)}</span><span>${esc(b)}</span></div>`).join("") +
-    (note ? `<div class="tip-note">${esc(note)}</div>` : "");
+/* The machine's PCIe link for the PCIe card: with several cards the one with the slowest link (gpu_pcie_bottleneck, which the server names
+   from ONE card: its generation, width and the generation it can reach), else the top-level fields (one card, or a server from before it).
+   gen is the generation the link can reach (NVML reports a lower one while a card is idle), cur the one it runs at now. */
+function pcieLink(hw) {
+  const b = hw && hw.gpu_pcie_bottleneck;
+  if (b && (b.gen || b.gen_max) && b.width) return { gen: b.gen_max || b.gen, cur: b.gen || null, width: b.width, card: b.card };
+  if (!hw) return { gen: null, cur: null, width: null, card: null };
+  return { gen: hw.gpu_pcie_gen_max || hw.gpu_pcie_gen || null, cur: hw.gpu_pcie_gen || null, width: hw.gpu_pcie_width || null, card: null };
 }
 
-// one floating tooltip, shown for whatever [data-tip] the pointer or keyboard is on. the bars are rebuilt every
-// second, so while a tip is up (tipHover) the render functions skip their rebuild and the element under the cursor stays
-let tipHover = false;
-function showTip(html, x, y) { const t = $("tip"); t.innerHTML = html; t.hidden = false; moveTip(x, y); requestAnimationFrame(() => { if (!t.hidden) t.dataset.show = "1"; }); }
-function moveTip(x, y) {
-  const t = $("tip"); if (t.hidden) return;
-  const r = t.getBoundingClientRect();
-  let left = x + 12, top = y - r.height - 10;
-  if (left + r.width > innerWidth - 8) left = x - r.width - 12;
-  if (left < 8) left = 8;
-  if (top < 8) top = y + 18;
-  t.style.left = `${left}px`; t.style.top = `${top}px`;
+// The Speed card's min and max (#4968, from PR #4968 by noahark): the slowest and the fastest of the newest SPEED_KEPT requests, the same
+// window the server keeps (GET /metrics?requests=all, newest last in its deque of 500). The page adds every polled request to its own
+// map and drops the oldest past SPEED_KEPT, so an extreme the server has let go of is gone here too. A new totals window (a server
+// restart) starts the map afresh from one full pull.
+const SPEED_KEPT = 500;
+let speedWin = new Map(), speedWinSince = null;
+function keepNewest(map, cap) {
+  if (map.size <= cap) return map;
+  const rows = [...map.values()].sort((a, b) => (a.time || 0) - (b.time || 0));
+  return new Map(rows.slice(-cap).map((r) => [r.id, r]));
 }
-function hideTip() { const t = $("tip"); t.dataset.show = "0"; setTimeout(() => { if (t.dataset.show === "0") t.hidden = true; }, 140); }
-document.addEventListener("pointerover", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return; tipHover = true; showTip(el.dataset.tip, e.clientX, e.clientY); });
-document.addEventListener("pointermove", (e) => { if (tipHover && !$("tip").hidden) moveTip(e.clientX, e.clientY); });
-document.addEventListener("pointerout", (e) => {
-  const el = e.target.closest("[data-tip]"); if (!el) return;
-  if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("[data-tip]") === el) return;
-  tipHover = false; hideTip();
-});
-document.addEventListener("focusin", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return; tipHover = true; const r = el.getBoundingClientRect(); showTip(el.dataset.tip, r.left + r.width / 2, r.top); });
-document.addEventListener("focusout", (e) => { if (e.target.closest("[data-tip]")) { tipHover = false; hideTip(); } });
-window.addEventListener("scroll", () => { if (!$("tip").hidden) hideTip(); }, true);
-
-// one stacked bar + its legend; each segment and legend row carries the same tooltip
-function drawMemBar(barEl, legendEl, total, segs) {
-  const denom = Math.max(total, segs.reduce((a, s) => a + s.bytes, 0), 1);
-  barEl.innerHTML = segs.map((s) => `<button class="mem-seg" style="width:${((100 * s.bytes) / denom).toFixed(2)}%;background:${memColor(s.kind)}" ` +
-    `data-tip="${esc(s.tip)}" tabindex="0" aria-label="${esc(`${s.label}: ${gb(s.bytes)} GB`)}"></button>`).join("");
-  legendEl.innerHTML = segs.map((s) => `<button class="mem-legend__row" data-tip="${esc(s.tip)}" tabindex="0">` +
-    `<span class="mem-dot" style="background:${memColor(s.kind)}"></span>` +
-    `<span class="mem-legend__label">${esc(s.label)}</span><span class="mem-legend__val">${esc(s.val || `${gb(s.bytes)} GB`)}</span></button>`).join("");
-}
-function slotKvTip(mem) {
-  const rows = (mem.slots || []).filter((s) => s.kv_bytes).map((s) => [`Slot ${s.slot}`, `${fmt(s.tokens)} tok · ${gb(s.kv_bytes, 2)} GB`]);
-  return tipHtml("Slot contexts (KV)", rows, null);
-}
-// the batch slots' device sessions: one row per slot with the tokens it holds, plus what the engine carved for
-// each and how many slots there are; the KV tokens themselves live in the pinned copies (the reserve's tooltip)
-function slotCarveTip(mem, carvePer) {
-  const slots = (mem.slots || []);
-  const n = slots.length || (carvePer && Math.round((mem.slot_carve_bytes || 0) / carvePer));
-  const rows = slots.map((s) =>
-    [`Slot ${s.slot} · ${s.state === "idle" ? "idle" : `${fmt(s.tokens)} tok`}`, null]);
-  if (!slots.length && mem.slot_carve_bytes) rows.push(["At load", bytesStr(mem.slot_carve_bytes)]);
-  if (carvePer) rows.push(["Device carveout", `${bytesStr(carvePer)} per slot`]);
-  if (n) rows.push(["Slots", fmt(n)]);
-  return tipHtml("Batch slots (device)", rows,
-    "Carved at load from the card: each slot's session holds its KV residency window, its indexer and " +
-    "recurrence state, and (with --batch-mtp) its drafter's state. The KV tokens live in the slot's full-context " +
-    "copy pinned in RAM: the System RAM bar's \"Batch slot reserve\".");
-}
-// the batch slots' pinned full-context K/V copies, one row per slot: what it holds now against the copy it owns
-function reserveTip(mem, kvSession) {
-  const slots = (mem.slots || []);
-  const rows = slots.length ? slots.map((s) =>
-    [`Slot ${s.slot}`,
-     `${s.state === "idle" ? "idle · " : `${fmt(s.tokens)} tok · `}${kvSession ? `${gb(s.kv_bytes || 0, 2)} / ${gb(kvSession, 2)} GB` : ""}`])
-    : (kvSession ? [["Per slot", bytesStr(kvSession)]] : null);
-  return tipHtml("Batch slot reserve", rows,
-    "Each slot's full-context K/V copy - where its KV tokens live - pinned in RAM from load (KV streaming). It " +
-    "never shrinks or moves with the tokens and is freed only when the model unloads.");
-}
-// the two stacked bars: system RAM split by what holds it, and the card's memory split by type
-function renderMemory(mem, eng) {
-  if (!mem || tipHover) return;
-  const arena = mem.arena_bytes || 0, conv = mem.conv_bytes || 0, vision = mem.vision_bytes || 0, server = mem.server_bytes || 0;
-  const engineRss = mem.engine_rss || 0, expertCache = mem.expert_cache_bytes || 0;
-  const kvTotal = (mem.slots || []).reduce((a, s) => a + (s.kv_bytes || 0), 0);
-  const kvReserve = mem.kv_slot_reserve_bytes || 0;   // the batch slots' pinned full-context K/V copies (KV streaming)
-  const kvSession = mem.kv_session_bytes || 0;
-  const kvStream = kvSession > 0;                     // KV streaming: the K/V's authoritative copy is pinned in RAM
-  const carve = mem.slot_carve_bytes || 0;            // the slots' device sessions, as the engine carved them
-  const carvePer = mem.slot_carve_per_slot || 0;
-  const engineRuntime = Math.max(0, engineRss - arena - conv - kvReserve);
-  const gpuMem = expertCache + (kvStream ? carve : kvTotal);   // the card's device memory: expert cache + what the slots hold on it
-  const segs = [];
-  if (arena) segs.push({kind: "experts", label: "Model experts in RAM", bytes: arena,
-    tip: tipHtml("Model experts in RAM", [["Resident", bytesStr(arena)]], "The expert weights the engine keeps in system RAM (its arena).")});
-  if (mem.unified && gpuMem) {
-    const grows = [["Expert cache", bytesStr(expertCache)]];
-    if (kvStream && carve) grows.push(["Batch slots (device)", bytesStr(carve)]);
-    else if (kvTotal) grows.push(["Slot contexts (KV)", bytesStr(kvTotal)]);
-    segs.push({kind: "gpu", label: "On the graphics card", bytes: gpuMem,
-      tip: tipHtml("Model memory on the graphics card", grows, "This machine shares one pool of RAM, so the card's memory counts as System RAM.")});
+const prefillOf = (r) => (r.prompt_ms > 0 && r.prompt_tokens != null && r.prompt_tokens - (r.reused || 0) > 0
+                          ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null);
+function speedRange(rows) {
+  const out = {};
+  for (const [key, get] of [["decode", (r) => r.decode_tok_s], ["prefill", prefillOf]]) {
+    const v = rows.map(get).filter((x) => x != null && x > 0);
+    out[key] = v.length ? {min: Math.min(...v), max: Math.max(...v), n: v.length} : null;
   }
-  if (conv) segs.push({kind: "conv", label: "Conversation cache", bytes: conv,
-    tip: tipHtml("Conversation cache", [["Parked now", bytesStr(conv)], ["Conversations", fmt(mem.conv_parked)], ["Budget", bytesStr(mem.conv_budget_bytes)]], "Whole conversations parked in RAM so a follow-up reuses them.")});
-  if (kvReserve) segs.push({kind: "slotres", label: "Batch slot reserve", bytes: kvReserve, tip: reserveTip(mem, kvSession)});
-  const strataOther = engineRuntime + vision + server;
-  if (strataOther) {
-    const rows = [];
-    if (engineRuntime) rows.push(["Engine residuals", bytesStr(engineRuntime)]);
-    if (vision) rows.push(["Vision encoder", bytesStr(vision)]);
-    if (server) rows.push(["Strata server", bytesStr(server)]);
-    segs.push({kind: "engine", label: "Strata (other)", bytes: strataOther,
-      tip: tipHtml("Strata (other)", rows, "Everything Strata holds in RAM besides the expert arena and the parked conversations: the engine's other memory (non-expert weights, runtime and, with KV streaming, the main session's own pinned K/V copy), the vision encoder and the web server.")});
-  }
-  const accounted = arena + conv + engineRuntime + vision + server + (mem.unified ? gpuMem : 0);
-  const other = Math.max(0, (mem.ram_used || 0) - accounted);
-  if (other) segs.push({kind: "system", label: "System & other apps", bytes: other,
-    tip: tipHtml("System & other apps", [["RAM in use", bytesStr(mem.ram_used)], ["Strata's parts", bytesStr(accounted)]], "The operating system, drivers and other programs: what is left of RAM in use once Strata's parts are subtracted.")});
-  drawMemBar($("ram-bar"), $("ram-legend"), mem.ram_total || 0, segs);
-
-  // Measured per process, so it moves with allocations.
-  const gpuParts = (mem.gpu_bytes || {});
-  const vramTotal = mem.gpu_mem_used || 0;
-  const vsegs = [];
-  if (expertCache) vsegs.push({kind: "expertcache", label: "Expert cache", bytes: expertCache,
-    val: eng && eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(expertCache)} GB` : null,
-    tip: tipHtml("Expert cache in VRAM", [["Resident", bytesStr(expertCache)]], "The experts kept on the card for fast lookup.")});
-  if (!kvStream && kvTotal) vsegs.push({kind: "slots", label: "Slot contexts (KV)", bytes: kvTotal, tip: slotKvTip(mem)});
-  if (carve) vsegs.push({kind: "slotres", label: "Batch slots (device)", bytes: carve, tip: slotCarveTip(mem, carvePer)});
-  const named = vsegs.reduce((a, s) => a + s.bytes, 0);
-  const gpuRest = vramTotal - named - (gpuParts.vision ? gpuParts.vision.total : 0);
-  if (gpuParts.vision && gpuParts.vision.total)
-    vsegs.push({kind: "visiongpu", label: "Vision encoder", bytes: gpuParts.vision.total,
-      tip: tipHtml("Image encoder on the graphics card", [["On the card", bytesStr(gpuParts.vision.total)]])});
-  if (gpuRest > 0) vsegs.push({kind: "othergpu", label: "Other", bytes: gpuRest,
-    tip: tipHtml("Other GPU memory", [["On the card", bytesStr(gpuRest)]])});
-  drawMemBar($("vram-bar"), $("vram-legend"), vramTotal, vsegs);
+  return out;
 }
-// the running slots' context fill, one row each (the single gauge is for one context)
-function renderCtxSlots(live, eng, mem) {
-  if (tipHover) return;
+async function pullSpeedWindow() {
+  try {
+    const r = await fetch("metrics?requests=all", {headers: headers()});
+    if (r.ok) for (const q of ((await r.json()).requests || [])) if (q.id != null) speedWin.set(q.id, q);
+    speedWin = keepNewest(speedWin, SPEED_KEPT);
+    fillSpeedRange();
+  } catch { /* the window stays as it is; the next polls add to it */ }
+}
+function fillSpeedRange() {
+  const range = speedRange([...speedWin.values()]);
+  for (const [id, key, d] of [["sr-speed", "decode", 1], ["sr-prefill", "prefill", 0]]) {
+    const r = range[key], el = $(id);
+    el.textContent = r ? `min ${fmt(r.min, d)} · max ${fmt(r.max, d)}` : "";
+    el.title = r ? `The slowest and the fastest of the last ${fmt(r.n)} requests. The server keeps up to 500.` : "";
+  }
+}
+// Power and temperature averages (#4968): a sample is taken at each poll while the server is working (queued, reading or generating;
+// idle time is left out) and weighs the seconds since the poll before it, at most HW_GAP_S, so a page that polled less often (a
+// background tab, another tab of this page) neither drops that time nor lets one sample stand for minutes. A new totals window or
+// another model starts the averages afresh. They cover what this page has watched, and their tooltip says how long that was.
+const HW_GAP_S = 2;
+let hwWin = [], hwKey = null, hwLast = null;
+function hwAverages(samples) {
+  let secs = 0, pw = 0, ps = 0;
+  const cols = samples.reduce((n, s) => Math.max(n, s.t.length), 0), tw = Array(cols).fill(0), ts = Array(cols).fill(0);
+  for (const s of samples) {
+    secs += s.w;
+    if (s.p != null) { pw += s.w; ps += s.w * s.p; }
+    s.t.forEach((x, c) => { if (x != null) { tw[c] += s.w; ts[c] += s.w * x; } });
+  }
+  return {seconds: secs, power: pw ? ps / pw : null, temps: tw.map((w, c) => (w ? ts[c] / w : null))};
+}
+function hwSample(win, last, now, hw, working) {
+  const w = last == null ? 1 : Math.min(Math.max(now - last, 0), HW_GAP_S);
+  if (!working || !w) return win;
+  const g = [...(hw.gpus || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
+  if (!g.length && hw.gpu_power == null) return win;
+  win.push({w, t: g.map((x) => x.temp), p: hw.gpu_power, names: g.map((x) => x.name)});
+  return win.length > 21600 ? win.slice(-18000) : win;
+}
+const spanText = (s) => (s < 90 ? `${fmt(s)} s` : s < 5400 ? `${fmt(s / 60)} min` : `${fmt(s / 3600, 1)} h`);
+function sampleHw(hw, working, key) {
+  const now = Date.now() / 1000;
+  if (hwKey !== key) { hwWin = []; hwKey = key; hwLast = null; }
+  hwWin = hwSample(hwWin, hwLast, now, hw, working);
+  hwLast = now;
+  const avg = hwAverages(hwWin), span = spanText(avg.seconds);
+  const pe = $("sr-power");
+  if (pe) {
+    pe.textContent = avg.power != null ? `avg ${fmt(avg.power)} W` : "";
+    pe.title = avg.power != null ? `Average power while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
+  }
+  const te = $("sr-temp");
+  if (te) {
+    const any = avg.temps.some((x) => x != null);
+    te.textContent = any ? `avg ${avg.temps.map((x) => (x == null ? "–" : fmt(x))).join(" / ")}` : "";
+    const names = hwWin.length ? hwWin[hwWin.length - 1].names : [];
+    const detail = avg.temps.map((x, i) => (x == null || !names[i] ? null : `${names[i]}: ${fmt(x)} °C`)).filter(Boolean).join(" · ");
+    te.title = any ? `${detail ? detail + "\n" : ""}Average temperature of each card while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
+  }
+}
+
+// The Context fill gauge (#4636, from PR #4636 by thisisspartan): the window split into what the engine already had cached, what is
+// being read, the answer so far and what is free. While a request runs it reads the live row (reused is the RESUME prefix; prompt_read
+// counts the reused part too); idle, the last request's prompt and answer show as cached, but only while that request's engine
+// process is the one running now (after a restart the cache is gone). A request larger than the window scales the parts down and turns
+// the percent red; 85 % and above is amber. `on` is the Model-state key: reading and generating light their row, a queued request says so.
+function contextParts(live, eng, last, on) {
   const ctx = eng.max_context || 0;
-  const kv = {}; (mem && mem.slots || []).forEach((s) => { kv[s.slot] = s; });
-  const color = {reading: "var(--st-info)", decoding: "var(--st-accent)"};
-  $("ctx-slots").innerHTML = (live.slots || []).map((s) => {
-    const used = s.state === "idle" ? (s.context_tokens || s.held_tokens || 0) : (s.prompt_tokens || 0) + (s.generated || 0);
-    const frac = ctx ? Math.min(1, used / ctx) : 0;
-    const k = kv[s.slot];
-    const tip = tipHtml(`Slot ${s.slot} · ${s.state}`,
-      [["Context", ctx ? `${fmt(used)} / ${fmt(ctx)} tokens` : `${fmt(used)} tokens`],
-       k && k.kv_bytes ? ["KV footprint", `${gb(k.kv_bytes, 2)} GB`] : null,
-       mem && mem.kv_session_bytes ? ["Reserved", `${gb(mem.kv_session_bytes, 2)} GB pinned at load`] : null,
-       s.tok_s ? ["Speed", `${fmt(s.tok_s, 1)} tok/s`] : null]);
-    return `<div class="ctx-slot" data-tip="${esc(tip)}" tabindex="0"><span class="ctx-slot__name">Slot ${s.slot}</span>` +
-      `<div class="ctx-slot__bar"><div style="width:${(frac * 100).toFixed(1)}%;background:${color[s.state] || "var(--st-mem-system)"}"></div></div>` +
-      `<span class="ctx-slot__val">${kfmt(used)}${ctx ? ` / ${ctxfmt(ctx)}` : ""}</span></div>`;
-  }).join("");
-}
-// the running slots' state, one row each, when several requests run together
-function renderStateSlots(live) {
-  if (tipHover) return;
-  const name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle"};
-  $("state-slots").innerHTML = (live.slots || []).map((s) => {
-    const active = s.state !== "idle";
-    const label = s.state === "decoding" && s.phase ? s.phase[0].toUpperCase() + s.phase.slice(1) : (name[s.state] || s.state);
-    const reading = s.state === "reading" && s.prompt_tokens ? Math.min(100, (100 * (s.prompt_read || 0)) / s.prompt_tokens) : null;
-    const pct = s.state === "decoding" && s.max_tokens ? Math.min(100, (100 * (s.generated || 0)) / s.max_tokens)
-      : reading != null ? reading : (active ? 100 : 0);
-    const detail = s.state === "decoding" ? `${fmt(s.generated || 0)} tok${s.tok_s ? ` · ${fmt(s.tok_s, 1)} t/s` : ""}`
-      : reading != null ? `${fmt(s.prompt_read || 0)} / ${fmt(s.prompt_tokens)} tok`
-      : active ? `${fmt(s.prompt_tokens || 0)} tok`
-      : `${fmt(s.context_tokens || s.held_tokens || 0)} tok`;
-    return `<div class="state-slot"><span class="state-slot__name">Slot ${s.slot}</span>` +
-      `<div class="state-slot__mid"><div class="state-slot__top"><span>${esc(label)}</span>` +
-      `<span class="state-slot__val">${esc(detail)}</span></div>` +
-      `<div class="st-progress"><div class="st-progress__bar" style="width:${pct}%;${s.state === "reading" ? "background:var(--st-info)" : ""}"></div></div></div></div>`;
-  }).join("");
-}
-
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, multiSlot) {
-  // model state
-  const lit = new Set((live.slots || []).map((s) => s.state));
-  if (live.queued > 0) lit.add("queued");
-  for (const b of document.querySelectorAll("#state-badges .st-badge")) b.classList.toggle("on", lit.has(b.dataset.s));
-  $("state-single").hidden = multiSlot;
-  $("state-slots").hidden = !multiSlot;
-  if (multiSlot) {
-    renderStateSlots(live);
-  } else {
-    const prog = $("state-progress");
-    const s = singleSlot(live);
-    let label = "Waiting for a request", detail = "", pct = 0;
-    if (s && s.state === "reading") {
-      label = "Reading prompt";
-      prog.dataset.tone = "info";
-      if (s.prompt_tokens) {
-        pct = (100 * (s.prompt_read || 0)) / s.prompt_tokens;
-        detail = `${fmt(s.prompt_read || 0)} / ${fmt(s.prompt_tokens)} tokens · ${fmt(pct)}%`;
-      } else {
-        detail = `${fmt(s.prompt_tokens || 0)} tokens`;
-      }
-    } else if (s && s.state === "decoding") {
-      label = s.phase ? s.phase[0].toUpperCase() + s.phase.slice(1) : "Decoding";
-      delete prog.dataset.tone;
-      pct = s.max_tokens ? Math.min(100, (100 * (s.generated || 0)) / s.max_tokens) : 0;
-      detail = `${fmt(s.generated || 0)} tokens · ${fmt(s.tok_s, 1)} tok/s`;
-    } else if (last) {
-      delete prog.dataset.tone;
-      detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
-    }
-    $("state-label").textContent = label;
-    $("state-detail").textContent = detail;
-    $("state-bar").style.width = `${pct}%`;
+  let cached = 0, read = 0, answer = 0;
+  if (live.state === "reading" || live.state === "generating") {
+    const p = live.prompt_tokens || 0;
+    cached = Math.min(live.reused || 0, p);
+    read = live.state === "generating" ? p - cached
+         : Math.min(Math.max(0, (live.prompt_read || 0) - cached), p - cached);
+    answer = live.state === "generating" ? Math.max(0, live.generated || 0) : 0;
+  } else if (live.state === "idle" && last && !(eng.gen != null && last.gen != null && last.gen !== eng.gen)) {
+    cached = (last.prompt_tokens || 0) + (last.output_tokens || 0);
   }
+  const used = cached + read + answer, scale = ctx > 0 && used > ctx ? ctx / used : 1;
+  const pct = ctx ? Math.round(Math.min(1, used / ctx) * 100) : null;
+  return {ctx, cached, read, answer, used, free: Math.max(0, ctx - used), scale, pct,
+          tone: ctx > 0 && used > ctx ? "danger" : pct != null && pct >= 85 ? "warn" : "",
+          now: on === "reading" ? "read" : on === "generating" ? "answer" : null, queued: on === "queued"};
+}
+function renderContext(live, eng, last, on) {
+  const c = contextParts(live, eng, last, on), ARC = 235.6;
+  let at = 0;
+  for (const k of ["cached", "read", "answer"]) {
+    const len = c.ctx ? ARC * c[k] * c.scale / c.ctx : 0, el = $(`ctx-seg-${k}`);
+    el.setAttribute("stroke-dasharray", `${len.toFixed(1)} 314.2`);
+    el.setAttribute("stroke-dashoffset", `${(-at).toFixed(1)}`);
+    el.style.opacity = len >= 1 ? "1" : "0";
+    at += len;
+  }
+  $("ctx-pct").textContent = c.pct == null ? "–" : `${c.pct}%`;
+  $("ctx-pct").dataset.tone = c.tone;
+  $("ctx-sub").textContent = c.ctx ? `${kfmt(c.used)} / ${ctxfmt(c.ctx)}` : "–";
+  for (const k of ["cached", "read", "answer", "free"]) {
+    $(`ctx-leg-${k}`).textContent = c.ctx || k !== "free" ? kfmt(c[k]) : "–";
+    $(`ctx-row-${k}`).classList.toggle("is-now", c.now === k);
+  }
+  $("ctx-note").hidden = !c.queued;
+}
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+  // model state
+  // A local turn keeps metrics on "unloaded" for the whole engine start.
+  const imageNow = imageLive(live);
+  const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
+  const on = !modelOp && live.queued > 0 ? "queued" : live.state;
+  for (const b of document.querySelectorAll("#state-badges .st-badge")) {
+    const lit = (b.dataset.s === on || b.dataset.s === live.state) && !(starting && b.dataset.s === "unloaded");
+    b.classList.toggle("on", lit);
+  }
+  const prog = $("state-progress");
+  let label = "Waiting for a request", detail = "", pct = 0;
+  if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
+    label = "Loading";
+    delete prog.dataset.tone;
+    detail = "The model is loading.";
+  } else if (imageNow && (live.state === "unloaded" || live.state === "reading" || live.state === "generating" || live.state === "idle")) {
+    label = live.state === "unloaded" ? "Loading" : "Generating image";
+    delete prog.dataset.tone;
+    detail = live.state === "unloaded" ? "The model is loading." : "An image is generating. It finishes on its own.";
+  } else if (modelOp === "unload") {
+    label = "Unloading";
+    delete prog.dataset.tone;
+    detail = "Freeing the GPU.";
+  } else if (live.state === "reading") {
+    label = "Reading prompt";
+    prog.dataset.tone = "info";
+    if (live.prompt_total) {
+      pct = (100 * live.prompt_read) / live.prompt_total;
+      detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
+    } else {
+      detail = `${fmt(live.prompt_tokens)} tokens`;
+    }
+  } else if (live.state === "generating") {
+    label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
+    delete prog.dataset.tone;
+    pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
+    detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
+  } else if (live.state === "unloaded") {
+    label = "Unloaded";
+    delete prog.dataset.tone;
+    detail = "Load brings it back. A message does too.";
+  } else if (last) {
+    delete prog.dataset.tone;
+    detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
+  }
+  $("state-label").textContent = label;
+  $("state-detail").textContent = detail;
+  $("state-bar").style.width = `${pct}%`;
 
   // the eight cards
-  const speed = live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null;
+  // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
+  // (token-weighted, the same figure the engine's DONE lines and Prometheus report). Live stays live.
+  const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > 0 ? totals.output_tokens / (totals.decode_ms / 1000) : null;
+  const readTokens = totals ? totals.prompt_tokens - (totals.reused || 0) : 0;
+  const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
+  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : last ? "Decode last request" : "Decode");
+            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
   const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
-                : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
+                : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
-            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : last ? "Prefill last request" : "Prefill");
+            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
+  if (speedWinSince !== (totals && totals.since)) { speedWin = new Map(); speedWinSince = totals && totals.since; pullSpeedWindow(); }
+  for (const r of requests) if (r.id != null) speedWin.set(r.id, r);
+  speedWin = keepNewest(speedWin, SPEED_KEPT);
+  fillSpeedRange();
   // a model split across several cards (issue #112): the cards show their total / mean / hottest, and each card's own
   const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index} ${f(g)}`).join(" · ");
   const multi = (hw.gpus || []).length > 1;
   setMetric("gpu", hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
             multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? "not available" : ""));
   spark("sp-gpu", h.gpu_util, 100);
-  // no "/ total": gpu_mem_total is the card's own memory, not a ceiling for what Strata may hold on it
-  const vramUsed = mem ? mem.gpu_mem_used : null;
-  // no expert count here: it labels the bar's own expert cache segment
-  setMetric("vram", vramUsed == null ? null : gb(vramUsed), "GB",
+  setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
             multi ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`))
-                  : st.gpu_note ? st.gpu_note : "");
-  spark("sp-vram", mem && mem.gpu_used_hist, vramUsed ? Math.max(vramUsed, 1) : null);
+                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : ""));
+  spark("sp-vram", h.gpu_mem_used, hw.gpu_mem_total);
+  // #5457: a card the server cannot read (a Mac has no temperature or power without root and no PCIe link; a Windows AMD card)
+  // says so, with the server's own reason, whether or not the GPU has a name
+  const unread = (v) => v == null && !multi && !!st.gpu_note;
   setMetric("temp", hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C",
-            multi ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : "");
+            multi ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : unread(hw.gpu_temp) ? "not available" : "",
+            unread(hw.gpu_temp) ? st.gpu_note : "");
   spark("sp-temp", h.gpu_temp, 90);
-  setMetric("power", hw.gpu_power == null ? null : fmt(hw.gpu_power), "W", hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit` : "");
+  setMetric("power", hw.gpu_power == null ? null : fmt(hw.gpu_power), "W",
+            multi ? per((g) => (g.power == null ? "–" : `${fmt(g.power)} W` +
+                                             (g.power_limit ? ` of ${fmt(g.power_limit)} W limit` : "")))
+                  : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit` : unread(hw.gpu_power) ? "not available" : "",
+            unread(hw.gpu_power) ? st.gpu_note : "");
   spark("sp-power", h.gpu_power, hw.gpu_power_limit);
-  const gen = hw.gpu_pcie_gen_max || hw.gpu_pcie_gen;
-  setMetric("pcie", gen ? `Gen${gen}` : null, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
-            hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${fmt(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0)} MB/s` +
-            (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""));
+  // each card trains its own link: with several cards the big number is the weakest card's and the line under it
+  // names every card, because one card's "Gen5 x8" said nothing about a second card trained down to x4
+  // (the per-card words follow the big number's rule: the link the card trained, not the lower one it idles at)
+  // a card that runs narrower than it could - capped to x8 in a x16 slot, or trained down by the board - says both,
+  // because the narrow number alone reads as a link someone chose
+  const link = (g) => { const v = g.pcie_gen_max || g.pcie_gen;
+                        return v ? `Gen${v}${g.pcie_width ? ` x${g.pcie_width}` +
+                               (g.pcie_width_max > g.pcie_width ? ` of x${g.pcie_width_max}` : "") : ""}` : "–"; };
+  // the big number with several cards: the one card whose link carries the least (gpu_pcie_bottleneck); the top-level fields are card 0's
+  const slow = multi && hw.gpu_pcie_bottleneck ? hw.gpu_pcie_bottleneck : null;
+  const one = slow ? { gen: slow.gen, gen_max: slow.gen_max, width: slow.width, width_max: slow.width_max }
+                   : { gen: hw.gpu_pcie_gen, gen_max: hw.gpu_pcie_gen_max, width: hw.gpu_pcie_width, width_max: hw.gpu_pcie_width_max };
+  const gen = one.gen_max || one.gen;
+  const width = one.width ? `x${one.width}` + (one.width_max > one.width ? ` of x${one.width_max}` : "") : "";
+  const rx = hw.gpu_pcie_rx_mb == null ? ""
+           : `${fmt(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0)} MB/s`;
+  setMetric("pcie", gen ? `Gen${gen}` : null, width,
+            multi ? `${per(link)}${rx ? ` · ${rx} total` : ""}`
+                  : rx === "" ? (unread(gen || null) ? "not available" : "") : `to GPU ${rx}` +
+                  (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""),
+            unread(gen || null) ? st.gpu_note : "");
   spark("sp-pcie", h.gpu_pcie_rx_mb);
   setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
   spark("sp-cpu", h.cpu, 100);
@@ -550,41 +711,59 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, 
               hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
   }
   spark("sp-disk", h.disk_read_mb);
+  // power and temperature averages (#4968); after the cards block above so that block stays self-contained
+  sampleHw(hw, !!live.state && live.state !== "idle" && live.state !== "unloaded", `${totals && totals.since}|${eng.model || ""}`);
 
-  // context fill: one gauge for a single context, one row per slot when several run together
-  const ctx = eng.max_context || 0;
-  const multiCtx = multiSlot;
-  $("ctx-single").hidden = multiCtx;
-  $("ctx-slots").hidden = !multiCtx;
-  if (multiCtx) {
-    renderCtxSlots(live, eng, mem);
-  } else {
-    const s = singleSlot(live);
-    let used = 0;
-    if (s) used = (s.prompt_tokens || 0) + (s.generated || 0);
-    else if (last) used = (last.prompt_tokens || 0) + (last.output_tokens || 0);
-    const frac = ctx ? Math.min(1, used / ctx) : 0;
-    $("ctx-fill").setAttribute("stroke-dasharray", `${(235.6 * frac).toFixed(1)} 314.2`);
-    $("ctx-fill").style.opacity = 235.6 * frac >= 3 ? "1" : "0";         // a near-zero arc would draw just its round cap
-    $("ctx-pct").textContent = `${Math.round(frac * 100)}%`;
-    $("ctx-sub").textContent = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : "–";
+  // the model card (#4968, from PR #4968 by noahark): which model this is (the name appears nowhere else on this tab) and the averages of
+  // the server's own totals since it started. Tooltips are plain title= text, like the rest of this tab.
+  $("ml-model").title = "Which model this server runs. Apps ask for it by this exact name.";
+  $("mv-model").textContent = eng.model || "–";
+  $("mv-model").title = eng.model || "";
+  $("ms-model").textContent = [eng.max_context ? `${ctxfmt(eng.max_context)} context` : null,
+                               eng.version ? `engine v${eng.version}` : null].filter(Boolean).join(" · ");
+  $("ms-model").title = "The context window this model runs with, and the engine's version.";
+  const avg = [];
+  if (totals && totals.requests) {
+    const read = totals.prompt_tokens - totals.reused;
+    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
+              "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted."]);
+    avg.push(["Prefill avg", totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
+              "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out."]);
+    avg.push(["Per request", `${fmt(totals.prompt_tokens / totals.requests)} in · ${fmt(totals.output_tokens / totals.requests, 1)} out`,
+              "The average prompt and answer length of one request."]);
+    avg.push(["Prompt reused", totals.prompt_tokens ? `${fmt((100 * totals.reused) / totals.prompt_tokens)}%` : "–",
+              "How much of each prompt came from the engine's cache instead of being read again. High means follow-ups are fast."]);
+    const t0 = new Date(totals.since * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    avg.push(["Since", `${t0} · ${fmt(totals.requests)} requests`,
+              "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it."]);
   }
-  // the memory bars: system RAM split by what holds it, and the card's memory split by type
-  // the total the bar is drawn against
-  $("slots-text").textContent = mem && mem.gpu_mem_used != null ? `${gb(mem.gpu_mem_used)} GB`
-                          : eng.expert_cache_mib ? `${gb((eng.expert_cache_mib || 0) * 1048576)} GB` : "–";
+  $("model-facts").innerHTML = avg.length
+    ? avg.map(([k, v, tip]) => `<span class="mf-k" title="${esc(tip)}">${esc(k)}</span><span class="mf-v">${esc(v)}</span>`).join("")
+    : `<span class="mf-k mf-k--wide">Averages start with the first request.</span>`;
+
+  // context fill (#4636): the running request in its parts, else the last one
+  renderContext(live, eng, last, on);
+  const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
+  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
+  $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
   $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
-  renderMemory(mem, eng);
+  const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
+  $("ram-bar").style.width = `${ramPct}%`;
+  if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
   $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
   $("temp-bar").style.width = hw.gpu_temp == null ? "0%" : `${Math.min(100, hw.gpu_temp)}%`;
 
   // recent requests
   const body = $("req-body");
+  // #5484: the VRAM hit rate column only when a request has one (a Mac and a model wholly in VRAM have no expert cache to hit)
+  const anyHit = requests.some((r) => r.hit_rate != null);
+  $("req-hit").hidden = !anyHit;
   if (!requests.length) {
-    body.innerHTML = `<tr><td colspan="9" class="muted">No requests yet</td></tr>`;
+    body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
   } else {
     const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
-                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"]};
+                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
+                   timeout: ["st-badge--queued", "Timeout"]};
     body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
       const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
@@ -597,7 +776,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, 
       const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
       return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
         <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
-        <td class="num">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
+        ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
     }).join("");
   }
   const all = $("req-all");
@@ -629,12 +808,14 @@ function renderAbout(eng, hw, st) {
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
     ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
-    ["Speculation", eng.spec ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
+    // #5080: the MTP line only when the MTP is the drafter (eng.drafting, strata_control/drafting.py engine_info; an engine too old to say had only the MTP)
+    ["Speculation", eng.spec && (eng.drafting == null || eng.drafting === "mtp") ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
     ["Images", eng.images ? "on" : "off"],
     ["Experimental speed projection", projectionText(eng.cvec)],
   ]);
   facts($("facts-hw"), [
-    ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}` : (st.gpu_note || "not readable (NVML)")],
+    // #5457: the server's reason for the readings it lacks is shown beside a named GPU too (a Mac always has a name)
+    ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}${st.gpu_note ? ` · ${st.gpu_note}` : ""}` : (st.gpu_note || "not readable (NVML)")],
     ["CPU", st.cpu_name ? `${st.cpu_name}${st.threads ? `, ${st.threads} threads` : ""}` : null],
     ["RAM", hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : null],
   ]);
@@ -752,10 +933,36 @@ function inline(s) {
     .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
 }
-function codeBlock(lang, code) {
-  return `<div class="st-code"><div class="st-code__head"><span>${esc(lang || "code")}</span>` +
-    `<button class="st-btn st-btn--icon" data-code-copy aria-label="Copy code">${icon("copy")}</button></div>` +
-    `<pre><code>${esc(code)}</code></pre></div>`;
+// An ```svg or ```html block that is complete gets a Preview button (serve/web/preview.js): the block's own code in a sandboxed
+// frame, built when it is first opened and again when the theme changes. The state lives on the box (data-preview), so it
+// resets if the answer is rebuilt. A page (html) can also be run WITH scripts, after a warning, one block at a time.
+function pageTheme() {
+  const root = document.documentElement;
+  return {dark: root.dataset.theme === "dark", ink: getComputedStyle(root).getPropertyValue("--st-ink").trim()};
+}
+function fillPreview(fr, scripts, blank) {
+  const box = fr.closest(".st-code");
+  const doc = blank ? null : StrataPreview.previewDoc(fr.dataset.lang, box.querySelector("pre").textContent, scripts, pageTheme(), window);
+  const nf = StrataPreview.makeFrame(doc, {scripts, title: fr.title, lang: fr.dataset.lang});
+  fr.replaceWith(nf);
+  box.classList.toggle("st-code--run", !!(doc && scripts));
+  const rb = box.querySelector("[data-preview-scripts]");
+  if (rb) {
+    rb.setAttribute("aria-pressed", String(!!(doc && scripts)));
+    rb.setAttribute("aria-label", doc && scripts ? tr("preview.stopScripts", "Stop scripts") : tr("preview.runScripts", "Run scripts"));
+  }
+}
+function refreshPreviews() { for (const fr of document.querySelectorAll("iframe[data-opened]")) fillPreview(fr, fr.dataset.scripts === "1"); }
+function codeBlock(lang, code, complete) {
+  const ok = complete && StrataPreview.canPreview(lang || "", code);
+  const kind = ok ? StrataPreview.kindOf(lang) : null;
+  const label = kind === "svg" ? tr("preview.showSvg", "Preview the picture") : tr("preview.showPage", "Preview the page");
+  const head = `<div class="st-code__head"><span>${esc(lang || tr("code.label", "code"))}</span><span class="st-code__btns">` +
+    (kind === "page" ? `<button class="st-btn st-btn--icon" data-preview-scripts aria-label="${esc(tr("preview.runScripts", "Run scripts"))}" aria-pressed="false" title="${esc(tr("preview.runScripts", "Run scripts"))}">${icon("warning")}</button>` : "") +
+    (ok ? `<button class="st-btn st-btn--icon" data-preview-toggle data-preview-label="${esc(label)}" aria-label="${esc(label)}" title="${esc(label)}" aria-pressed="false">${icon("image")}</button>` : "") +
+    `<button class="st-btn st-btn--icon" data-code-copy aria-label="${esc(tr("code.copy", "Copy code"))}">${icon("copy")}</button></span></div>`;
+  const prev = ok ? `<div class="st-code__preview"><iframe sandbox="" title="${esc(kind === "svg" ? tr("preview.titleSvg", "Picture preview") : tr("preview.titlePage", "Page preview"))}" data-lang="${esc(lang)}"></iframe></div>` : "";
+  return `<div class="st-code">${head}<pre><code>${esc(code)}</code></pre>${prev}</div>`;
 }
 function blocks(text) {
   const out = [], lines = text.split("\n");
@@ -801,8 +1008,8 @@ function markdown(text) {
     html += blocks(rest.slice(0, m.index));
     rest = rest.slice(m.index + m[0].length);
     const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
-    if (!end) { html += codeBlock(m[2].trim(), rest); break; }         // still streaming
-    html += codeBlock(m[2].trim(), rest.slice(0, end.index));
+    if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }  // still streaming: no preview of a half-written block
+    html += codeBlock(m[2].trim(), rest.slice(0, end.index), true);
     rest = rest.slice(end.index + end[0].length);
   }
   return html;
@@ -813,7 +1020,8 @@ function markdown(text) {
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
-const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true};
+const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true, math: false,
+                  chatList: false, chatEdit: false, whileBusy: "wait"};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 function samplingUntouched(s) {
   const t = +s.temperature;
@@ -821,14 +1029,10 @@ function samplingUntouched(s) {
 }
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
-let messages = store.get("chat", []);
+let messages = store.get("chat", []);   // the open chat's messages (chats-ui.js: with the saved-chats list on, also that chat's own)
 let attachments = [];                 // {name, url}
-let busy = null;                      // {controller, msg}
-
-function saveChat() {
-  store.set("chat", messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name})),
-                                           files: (m.files || []).map((f) => ({name: f.name}))})));
-}
+let busy = null;                      // {controller, msg, cut, cutAfterTool}
+let pending = null;                   // a message parked while an answer is written: {text, images, files, mode}
 function timeStr(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
 
 function msgEl(m, i) {
@@ -852,8 +1056,9 @@ function msgEl(m, i) {
       const wrap = document.createElement("div");
       wrap.className = "msg-images";
       for (const im of m.images) {
-        if (im.url) { const img = document.createElement("img"); img.src = im.url; img.alt = im.name || "image"; wrap.appendChild(img); }
-        else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || "image"); wrap.appendChild(c); }
+        const shownSrc = im.url || (StrataHistory.validThumb(im.thumb) ? im.thumb : "");   // a stored preview only when it is one this page makes
+        if (shownSrc) { const img = document.createElement("img"); img.src = shownSrc; img.alt = im.name || tr("chat.image", "image"); wrap.appendChild(img); }  // the session keeps the original, a reloaded chat shows the small preview
+        else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || tr("chat.image", "image")); wrap.appendChild(c); }
       }
       el.appendChild(wrap);
     }
@@ -863,31 +1068,38 @@ function msgEl(m, i) {
     el.appendChild(b);
     const meta = document.createElement("div");
     meta.className = "st-msg__meta";
-    meta.textContent = `You · ${timeStr(m.time)}`;
+    meta.textContent = `${tr("chat.you", "You")} · ${timeStr(m.time)}`;
     el.appendChild(meta);
   } else {
     el.innerHTML = `<details class="st-collapse think" hidden><summary>${icon("thinking", "st-icon st-icon--sm")}<span class="think-title"></span>` +
       `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="st-collapse__body thinking"></div></details>` +
       `<div class="st-bubble"></div><div class="st-msg__meta"><span class="meta-text"></span>` +
-      `<button class="st-btn st-btn--icon" data-msg-copy aria-label="Copy the answer" title="Copy">${icon("copy")}</button></div>`;
+      `<button class="st-btn st-btn--secondary msg-finish" type="button" data-msg-finish hidden ` +
+      `title="${esc(tr("chat.finishFromThinkingTitle", "Write an answer from what the model worked out before you stopped it. It doesn't think any further."))}">` +
+      `${esc(tr("chat.finishFromThinking", "Answer from this thinking"))}</button>` +
+      `<button class="st-btn st-btn--icon" data-msg-copy aria-label="${esc(tr("chat.copyAnswer", "Copy the answer"))}" title="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button></div>`;
     updateAssistant(el, m, false);
   }
+  const actions = msgActions(m, i);                 // edit / regenerate / rewind (chats-ui.js), when switched on
+  if (actions) el.appendChild(actions);
   return el;
 }
 // One MCP tool call in the answer: a compact block (name, state, a one-line preview) that opens to the arguments and
 // the result as the model read it.  Its body is built only while open: a result can be 20,000 characters.
-const TOOL_STATE = {writing: ["st-badge--reading", "Writing"], running: ["st-badge--generating", "Running"], done: ["", "Done"],
-                    error: ["st-badge--error", "Error"], skipped: ["st-badge--queued", "Not run"]};
+const TOOL_STATE = {writing: ["st-badge--reading", () => tr("tool.writing", "Writing")], running: ["st-badge--generating", () => tr("tool.running", "Running")],
+                    done: ["", () => tr("tool.done", "Done")], error: ["st-badge--error", () => tr("tool.error", "Error")],
+                    skipped: ["st-badge--queued", () => tr("tool.skipped", "Not run")]};
 function toolHtml(t, k) {
-  const [cls, label] = TOOL_STATE[t.state] || ["", t.state];
+  const [cls, labelOf] = TOOL_STATE[t.state] || ["", () => t.state];
+  const label = labelOf();
   const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
   const preview = t.result != null ? t.result : args.replace(/\s+/g, " ");
   let body = "";
   if (t.open) {
-    body = `<div class="tool-call__label">Arguments</div><pre class="tool-call__pre">${esc(args || "(being written)")}</pre>`;
+    body = `<div class="tool-call__label">${esc(tr("tool.arguments", "Arguments"))}</div><pre class="tool-call__pre">${esc(args || tr("tool.beingWritten", "(being written)"))}</pre>`;
     if (t.result != null) {
-      body += `<div class="tool-call__label">${t.ok ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
-              `${t.truncated ? ", cut for the model" : ""}</div><pre class="tool-call__pre">${esc(t.result)}</pre>`;
+      body += `<div class="tool-call__label">${esc(t.ok ? tr("tool.result", "Result") : tr("tool.error", "Error"))}${t.chars ? ` · ${esc(tr("tool.chars", "{n} characters", {n: fmt(t.chars)}))}` : ""}` +
+              `${t.truncated ? esc(tr("tool.cut", ", cut for the model")) : ""}</div><pre class="tool-call__pre">${esc(t.result)}</pre>`;
     }
   }
   return `<details class="st-collapse tool-call" data-tool="${k}" data-state="${esc(t.state)}"${t.open ? " open" : ""}>` +
@@ -897,17 +1109,53 @@ function toolHtml(t, k) {
     `<span class="st-badge ${cls}">${esc(label)}</span>${t.ms != null && t.state !== "skipped" ? `<span class="muted small">${fmt(t.ms / 1000, 1)} s</span>` : ""}` +
     `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="st-collapse__body">${body}</div></details>`;
 }
+// Raster tool results are same-origin cached files; credentials stay in request headers.
+const mediaBlobs = new Map();
+let mediaEpoch = 0;
+function clearToolMedia() {
+  mediaEpoch++;
+  for (const pending of mediaBlobs.values()) pending.then((url) => URL.revokeObjectURL(url), () => {});
+  mediaBlobs.clear();
+}
+window.addEventListener("pagehide", clearToolMedia);
+window.addEventListener("pageshow", (event) => { if (event.persisted) hydrateToolImages(document); });
+function safeToolMedia(url) { return typeof url === "string" && /^tool-media\/[0-9a-f]{64}\.(png|jpg|webp)$/.test(url); }
+function toolImages(t) {
+  return (t.images || []).filter((im) => safeToolMedia(im.url)).map((im) =>
+    `<figure class="tool-image"><img data-tool-image="${esc(im.url)}" alt="Tool image" loading="lazy">` +
+    `<figcaption><a class="st-btn" data-tool-download="${esc(im.url)}" download="${esc(im.name || "generated-image.png")}">Download image</a></figcaption></figure>`).join("");
+}
+function hydrateToolImages(root) {
+  root.querySelectorAll("[data-tool-image]").forEach((img) => {
+    const url = img.dataset.toolImage, epoch = mediaEpoch;
+    if (!safeToolMedia(url)) return;
+    if (!mediaBlobs.has(url)) mediaBlobs.set(url, fetch(url, {headers: headers()}).then((r) => {
+      if (!r.ok) throw new Error("Image unavailable");
+      return r.blob();
+    }).then((b) => URL.createObjectURL(b)).catch((e) => {if (epoch === mediaEpoch) mediaBlobs.delete(url); throw e;}));
+    mediaBlobs.get(url).then((blob) => {
+      if (epoch !== mediaEpoch || !img.isConnected) return;
+      img.src = blob;
+      const a = img.closest("figure").querySelector("[data-tool-download]");
+      a.href = blob;
+    }).catch(() => { img.alt = "Image unavailable; try refreshing"; });
+  });
+}
 // the answer's text with the tool blocks where the model called them
+// math (opt-in, serve/web/math.js): formulas become placeholders before the Markdown runs and are drawn after it
+function answerMarkdown(text) {
+  return settings.math ? StrataMath.markdown(text, markdown) : markdown(text);
+}
 function answerHtml(m) {
-  if (!m.tools || !m.tools.length) return markdown(m.text || "");
+  if (!m.tools || !m.tools.length) return answerMarkdown(m.text || "");
   let html = "", pos = 0;
   m.tools.forEach((t, k) => {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) html += markdown(m.text.slice(pos, at));
+    if (at > pos) html += answerMarkdown(m.text.slice(pos, at));
     pos = at;
-    html += toolHtml(t, k);
+    html += toolHtml(t, k) + toolImages(t);
   });
-  return html + markdown(m.text.slice(pos));
+  return html + answerMarkdown(m.text.slice(pos));
 }
 // a tool event from the stream (the `strata_mcp` field of a chunk)
 function onTool(m, x) {
@@ -918,7 +1166,7 @@ function onTool(m, x) {
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
   } else if (x.event === "result") {
-    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
+    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms, images: x.images || [], vision: x.vision === true,
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
   }
 }
@@ -926,9 +1174,9 @@ function updateAssistant(el, m, streaming) {
   const det = el.querySelector("details.think");
   if (m.reasoning) {
     det.hidden = false;
-    const thinkingNow = streaming && !m.text;
-    el.querySelector(".think-title").textContent = thinkingNow ? "Thinking…" :
-      m.thinkSecs != null ? `Thought for ${fmt(m.thinkSecs, 1)} s` : "Thoughts";
+    const thinkingNow = streaming && !m.text && !m.fromThinking;   // finishing a stopped reply thinks no further (#5508)
+    el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
+      m.thinkSecs != null ? tr("think.for", "Thought for {s} s", {s: fmt(m.thinkSecs, 1)}) : tr("think.done", "Thoughts");
     const body = el.querySelector(".thinking");
     if (det.open || thinkingNow) body.textContent = m.reasoning;
     else body.dataset.pending = "1";
@@ -944,26 +1192,84 @@ function updateAssistant(el, m, streaming) {
     bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
   } else {
     bubble.innerHTML = answerHtml(m);
+    hydrateToolImages(bubble);
+    if (settings.math) StrataMath.hydrate(bubble);
     if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
   }
-  el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? "Stopped" : "");
+  el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
+  const finish = el.querySelector("[data-msg-finish]");
+  if (finish) finish.hidden = streaming || !canFinishFromThinking(m);
 }
 function renderChat() {
   const chat = $("chat");
   chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
   $("chat-empty").hidden = messages.length > 0;
   messages.forEach((m, i) => chat.appendChild(msgEl(m, i)));
+  renderSidebar();
+  renderParent();
+  renderUndoBar();
   scrollDown(true);
 }
-function nearBottom() { const s = $("chat-scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 120; }
-function scrollDown(force) { const s = $("chat-scroll"); if (force || nearBottom()) s.scrollTop = s.scrollHeight; }
+// Follow the answer while the reader has not left (#4014). Asking "am I within 120 px of the bottom?" on every frame pulled
+// the view back after every wheel notch (a notch is about 100 px), so scrolling up during a long answer only worked by
+// dragging the scrollbar. Now the reader's own input lets go (wheel up, a finger or a key moving up, the scrollbar), and a
+// scroll back to the bottom follows again.
+let stickToBottom = true, lastReaderInput = 0;
+const FOLLOW_SLACK = 24, FAR_AWAY = 400, INPUT_WINDOW_MS = 400;
+function followAfterScroll(distance, wasFollowing, msSinceInput) {
+  if (distance <= FOLLOW_SLACK) return true;
+  if (msSinceInput <= INPUT_WINDOW_MS || distance > FAR_AWAY) return false;
+  return wasFollowing;
+}
+function scrollDown(force) {
+  const s = $("chat-scroll");
+  if (force) stickToBottom = true;
+  if (stickToBottom) s.scrollTop = s.scrollHeight;
+}
+(function watchReader() {
+  const s = $("chat-scroll");
+  const touch = () => { lastReaderInput = Date.now(); };
+  s.addEventListener("wheel", (e) => { touch(); if (e.deltaY < 0 && s.scrollTop > 0) stickToBottom = false; }, {passive: true});
+  s.addEventListener("touchmove", touch, {passive: true});
+  s.addEventListener("pointerdown", touch, {passive: true});
+  s.addEventListener("keydown", (e) => {
+    touch();
+    if (["PageUp", "ArrowUp", "Home"].includes(e.key) && e.target === s && s.scrollTop > 0) stickToBottom = false;
+  });
+  s.addEventListener("scroll", () => {
+    stickToBottom = followAfterScroll(s.scrollHeight - s.scrollTop - s.clientHeight, stickToBottom, Date.now() - lastReaderInput);
+  }, {passive: true});
+})();
 
 $("chat").addEventListener("click", (e) => {
   const cc = e.target.closest("[data-code-copy]");
   if (cc) { copyText(cc.closest(".st-code").querySelector("pre").textContent, cc); return; }
+  // an svg/html block: flip between its code and its sandboxed preview. Closing the preview also turns scripts off.
+  const pv = e.target.closest("[data-preview-toggle]");
+  if (pv) {
+    const box = pv.closest(".st-code");
+    const on = box.dataset.preview === "true";
+    if (on) delete box.dataset.preview; else box.dataset.preview = "true";
+    pv.setAttribute("aria-pressed", String(!on));
+    pv.setAttribute("aria-label", on ? pv.dataset.previewLabel : tr("preview.showCode", "Show the code"));
+    const fr = box.querySelector("iframe");
+    if (on) fillPreview(fr, false, true);
+    else if (!fr.dataset.opened) fillPreview(fr, false);
+    return;
+  }
+  const rs = e.target.closest("[data-preview-scripts]");
+  if (rs) {
+    const fr = rs.closest(".st-code").querySelector("iframe");
+    const run = fr.dataset.scripts !== "1";
+    if (run && !confirm(tr("preview.confirm", "Run this code with scripts?\n\nIt runs in your browser, cut off from this chat and from the network, but it can still freeze the tab, and it is code the model wrote.\n\nOnly this block, and only until you close the preview."))) return;
+    fillPreview(fr, run);
+    return;
+  }
   const mc = e.target.closest("[data-msg-copy]");
   if (mc) { const i = +mc.closest(".st-msg").dataset.i; copyText(messages[i].text, mc); return; }
+  const mf = e.target.closest("[data-msg-finish]");
+  if (mf) { const m = messages[+mf.closest(".st-msg").dataset.i]; if (m) finishFromThinking(m); return; }
   // a tool block: its open state lives in the message (the answer is rebuilt while it streams), so the click sets it
   const sum = e.target.closest(".tool-call > summary");
   if (sum) {
@@ -1016,7 +1322,12 @@ function assistantMessages(m) {
     const at = Math.min(Math.max(pos, calls[0].at || 0), m.text.length);
     out.push({role: "assistant", content: m.text.slice(pos, at).trim(),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
-    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result});
+    for (const t of calls) {
+      const pictures = t.vision ? (t.images || []).filter((im) => safeToolMedia(im.url)) : [];
+      const content = pictures.length ? [{type: "text", text: t.result}, ...pictures.map((im) =>
+        ({type: "image_url", image_url: {url: "strata-tool-media:" + im.url.split("/").pop()}}))] : t.result;
+      out.push({role: "tool", tool_call_id: t.id, content});
+    }
     pos = at;
   }
   const rest = m.text.slice(pos).trim();
@@ -1024,31 +1335,139 @@ function assistantMessages(m) {
   return out;
 }
 
+function busyHint() {
+  const mode = settings.whileBusy;
+  return mode === "queue" ? tr("composer.hintQueue", "Enter sends when the answer is done")
+       : mode === "interject" ? tr("composer.hintInterject", "Enter stops the answer here and sends now") : "";
+}
+// While an answer is written, Send is off ("wait", as always) or parks the message ("queue", "interject": Chat settings)
+const parksWhileBusy = () => settings.whileBusy === "queue" || settings.whileBusy === "interject";
 function setBusy(on) {
   $("stop-btn").hidden = !on;
-  $("send-btn").disabled = on;
-  $("composer-hint").textContent = on ? "" : "Shift+Enter: new line";
+  $("send-btn").disabled = (on && !parksWhileBusy()) || !!panel;
+  $("input").disabled = !!panel;
+  $("composer-hint").textContent = panel ? tr("composer.finishOpen", "Save or cancel what is open above to continue")
+                                         : on ? busyHint() : tr("composer.newline", "Shift+Enter: new line");
+  if (settings.chatEdit) syncActions();                 // the buttons follow the state: none under the answer being written
+  $("s-list").disabled = $("s-edit").disabled = !!busy || !!panel;      // they change the messages on the screen
+  renderUndoBar();
+  renderPending();
 }
 
-async function send() {
-  const text = $("input").value.trim();
-  if ((!text && !attachments.length) || busy) return;
-  messages.push({role: "user", text, images: attachments.filter((a) => a.kind !== "file"),
-                 files: attachments.filter((a) => a.kind === "file"), time: Date.now()});
-  attachments = [];
-  renderAttachments();
-  $("input").value = "";
-  autosize();
-  const m = {role: "assistant", text: "", reasoning: "", time: Date.now()};
-  messages.push(m);
+// A message sent while an answer is being written (#4004). "queue": it waits and goes when the answer is done. "interject": the
+// answer stops where it is (what is written stays, marked interrupted) and the message goes at once; if a tool is running, the
+// tool finishes first. Only one message waits. Off by default: with "wait" the page does nothing, as before.
+function park(p, own) {
+  if (!parksWhileBusy()) return;
+  if (pending) { toast("warn", tr("pending.one", "A message is already waiting"), tr("pending.oneText", "Take it back or wait until it is sent.")); return; }
+  pending = {...p, mode: settings.whileBusy};
+  if (own) { attachments = []; renderAttachments(); $("input").value = ""; autosize(); }
+  if (pending.mode === "interject") requestCut();
+  setBusy(!!busy);
+}
+function requestCut() {
+  if (!busy || busy.cut) return;
+  if ((busy.msg.tools || []).some((t) => t.state === "running")) { busy.cutAfterTool = true; return; }   // let the tool finish
+  busy.cut = true;
+  busy.controller.abort();
+}
+function renderPending() {
+  let el = $("pending");
+  if (!pending) { if (el) el.remove(); return; }
+  if (!el) {
+    el = node("div", "pending");
+    el.id = "pending";
+    el.setAttribute("role", "status");
+    el.innerHTML = "<span class=\"pending__text\"></span><span class=\"pending__actions\"><button type=\"button\" class=\"st-btn st-btn--secondary\" data-pending-now></button>" +
+      "<button type=\"button\" class=\"st-btn st-btn--secondary\" data-pending-back></button></span>";
+    el.querySelector("[data-pending-now]").onclick = pendingNow;
+    el.querySelector("[data-pending-back]").onclick = releasePending;
+    $("composer").before(el);
+  }
+  const quote = (pending.text || (pending.files[0] || pending.images[0] || {}).name || "").replace(/\s+/g, " ").slice(0, 70);
+  const text = !busy ? tr("pending.ready", "Not sent yet: “{text}”", {text: quote})
+    : pending.mode === "queue" ? tr("pending.queued", "Sends when this answer is done: “{text}”", {text: quote})
+    : busy.cutAfterTool ? tr("pending.afterTool", "Waiting for the tool to finish, then sending: “{text}”", {text: quote})
+    : tr("pending.cutting", "Stopping the answer, then sending: “{text}”", {text: quote});
+  el.querySelector(".pending__text").textContent = text;
+  const now = el.querySelector("[data-pending-now]");
+  now.textContent = busy ? tr("pending.sendNow", "Send now") : tr("pending.send", "Send");
+  now.hidden = !!busy && pending.mode === "interject";            // already on its way
+  el.querySelector("[data-pending-back]").textContent = tr("pending.takeBack", "Take back");
+}
+function pendingNow() {
+  if (!pending) return;
+  if (busy) { pending.mode = "interject"; requestCut(); setBusy(true); return; }
+  const p = pending;
+  pending = null;
+  setBusy(false);
+  send(p);
+}
+// the waiting message goes back into the message box (a chat switch or a new chat must not lose it)
+function releasePending() {
+  if (!pending) return;
+  const p = pending;
+  pending = null;
+  if (!$("input").value.trim()) $("input").value = p.text;
+  else $("input").value = `${p.text}\n\n${$("input").value}`;
+  attachments = [...p.images, ...p.files, ...attachments];
+  renderAttachments(); autosize();
+  setBusy(!!busy);
+}
+// after an answer: an interrupted one sends an interjection, a finished one sends a queued message
+function settlePending(cut, finished) {
+  if (!pending) return;
+  if ((pending.mode === "interject" && cut) || (pending.mode === "queue" && finished)) {
+    const p = pending;
+    pending = null;
+    setBusy(false);
+    send(p);
+  }
+}
+
+// the message box (or a parked message, `payload`) becomes a user turn and a reply is asked for
+async function send(payload) {
+  const own = !payload;
+  const p = payload || {text: $("input").value.trim(), images: attachments.filter((a) => a.kind !== "file"),
+                        files: attachments.filter((a) => a.kind === "file")};
+  if (!p.text && !p.images.length && !p.files.length) return;
+  if (panel) return;                                  // something is open above (an edit): finish it first
+  if (busy) { park(p, own); return; }
+  clearUndo();
+  messages.push({role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()});
+  if (own) {
+    attachments = [];
+    renderAttachments();
+    $("input").value = "";
+    autosize();
+  }
+  return generateReply();
+}
+// #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
+// with thinking off, that hands the model what it worked out and asks for the answer only (history.js finishTurn).
+const canFinishFromThinking = (m) => StrataHistory.canFinishFromThinking(messages, m, !!busy);
+const finishMessages = (m) => [...apiMessages(), StrataHistory.finishTurn(m.reasoning)];
+function finishFromThinking(m) {
+  if (!canFinishFromThinking(m)) return;
+  clearUndo();
+  return generateReply({into: m});
+}
+// an answer for the messages as they are: the last one is a user turn (opts.into: the stopped reply to finish, see finishFromThinking)
+async function generateReply(opts = {}) {
+  const finishing = !!opts.into;
+  const m = opts.into || {role: "assistant", text: "", reasoning: "", time: Date.now()};
+  if (finishing) { delete m.stopped; delete m.meta; m.fromThinking = true; }
+  else messages.push(m);
   renderChat();
   const el = $("chat").lastElementChild;
   const controller = new AbortController();
-  busy = {controller, msg: m};
+  busy = {controller, msg: m, cut: false, cutAfterTool: false};
   setBusy(true);
+  paintLive();
 
-  const body = {model: health.model, messages: apiMessages(), stream: true,
-                reasoning_effort: settings.thinking};
+  const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
+                reasoning_effort: finishing ? "none" : settings.thinking};
+  if (!finishing) body.reasoning_effort = thinkingForFamily(settings.thinking);
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
   } else if (!samplingUntouched(settings)) {
@@ -1056,6 +1475,10 @@ async function send() {
   }
   if (settings.seed) body.seed = +settings.seed;
   if (settings.max) body.max_tokens = +settings.max;
+  if (finishing) {                                     // low and fixed: the answer is read off what was worked out (#5508)
+    body.temperature = 0.2;
+    delete body.top_p; delete body.top_k;
+  }
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
 
@@ -1067,7 +1490,7 @@ async function send() {
     if (!r.ok) {
       let msg = `HTTP ${r.status}`;
       try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-      if (r.status === 401) msg = "This server needs an API key: add it under About > Settings.";
+      if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom();
       throw new Error(msg);
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
@@ -1085,9 +1508,13 @@ async function send() {
         if (data === "[DONE]") continue;
         let j;
         try { j = JSON.parse(data); } catch (e) { continue; }
-        if (j.error) throw new Error(j.error.message || "the engine reported an error");
+        if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
         if (j.usage) usage = j.usage;
-        if (j.strata_mcp) onTool(m, j.strata_mcp);
+        if (j.strata_mcp) {
+          onTool(m, j.strata_mcp);
+          // an interjection waited for a running tool: it has its result now, so the answer can stop
+          if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
+        }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content) {
@@ -1107,48 +1534,64 @@ async function send() {
     }
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
-    else { m.error = e.message || String(e); toast("error", "The request failed", m.error, 6000); }
+    else { m.error = e.message || String(e); toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000); }
   }
+  const cut = busy.cut;                                      // an interjection ended it: kept as written, marked interrupted
+  if (cut) m.interrupted = true;
   if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
   const n = usage ? usage.completion_tokens : null;
+  const ended = cut ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
   if (n && firstAt) {
     const secs = (performance.now() - firstAt) / 1000;
-    m.meta = `${fmt(n)} tokens${secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : ""}${m.stopped ? " · stopped" : ""}` +
-             (projectionLoaded() ? (settings.esp ? " · projection on" : " · projection off") : "");
+    m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
+             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
   } else if (m.stopped) {
-    m.meta = "Stopped";
+    m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
-  if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${ran} tool call${ran > 1 ? "s" : ""}`;
-  if (m.limit) m.meta = `${m.meta || ""} · stopped at the limit of ${m.limit} tool rounds (mcp.max_rounds)`;
+  if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
+  if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
+  if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
   busy = null;
   setBusy(false);
+  paintLive();
   if (frame) cancelAnimationFrame(frame);
   updateAssistant(el, m, false);
   saveChat();
   scrollDown();
+  settlePending(cut, !m.stopped && !m.error);
 }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
 $("stop-btn").onclick = () => { if (busy) busy.controller.abort(); };
+const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  if (composerIme(e)) return;
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
 function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = `${Math.min(t.scrollHeight, innerHeight * 0.4)}px`; }
 $("input").addEventListener("input", autosize);
 
+// one chat, as before: New chat clears it, with an Undo (with the saved-chats list on, its own New chat button does this job)
 $("new-btn").onclick = () => {
-  if (busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (busy) { stillWriting(); return; }
+  if (panel) { closePanel(); }
+  clearUndo();
+  releasePending();
   if (!messages.length) return;
   const backup = messages;
+  clearToolMedia();
   messages = [];
   saveChat();
   renderChat();
-  toast("info", "New chat", "The last one was cleared.", 6000, {label: "Undo", run: () => { messages = backup; saveChat(); renderChat(); }});
+  toast("info", tr("chat.newToast", "New chat"), tr("chat.clearedToast", "The last one was cleared."), 6000, {label: tr("undo", "Undo"), run: () => {
+    if (busy || messages.length) return;                         // a new question since: the cleared chat is not put back over it
+    messages = backup; saveChat(); renderChat();
+  }});
 };
 $("export-btn").onclick = () => {
-  if (!messages.length) { toast("info", "Nothing to save yet"); return; }
+  if (!messages.length) { toast("info", tr("export.nothing", "Nothing to save yet")); return; }
   const tools = (m) => (m.tools || []).filter((t) => t.result != null).map((t) =>
     `<details><summary>Tool ${t.server ? `${t.server} / ` : ""}${t.tool || t.name}${t.ok ? "" : " (error)"}</summary>\n\n` +
     `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
@@ -1168,22 +1611,34 @@ function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
          TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
 }
+// a small preview kept next to the name: the full data URL would fill the browser's store, the thumbnail does not. The rule is in
+// history.js (StrataHistory.makeThumb, #5998 review): it never rejects and nothing waits for it, so a picture the browser cannot draw keeps its original.
+const thumbDeps = {makeImage: () => new Image(), makeCanvas: () => document.createElement("canvas")};
+
 function addFiles(files) {
   for (const f of files) {
     if (f.type.startsWith("image/")) {
-      if (!health.images) { toast("warn", "Pictures are off", "This model was set up for text only."); continue; }
-      if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
+      if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
+      if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
       const r = new FileReader();
-      r.onload = () => { attachments.push({kind: "image", name: f.name || "pasted image", url: r.result}); renderAttachments(); };
+      r.onload = () => {
+        const url = r.result;
+        // the original goes in at once; the preview is added to the same entry when it is ready (a message sent before that keeps none)
+        const entry = {kind: "image", name: f.name || tr("file.pasted", "pasted image"), url};
+        attachments.push(entry);
+        renderAttachments();
+        StrataHistory.makeThumb(url, thumbDeps).then((thumb) => { if (thumb) entry.thumb = thumb; });
+      };
       r.readAsDataURL(f);
       continue;
     }
-    if (!isTextFile(f)) { toast("warn", "Not a text file", `${f.name}: attach text files (code, notes, logs, data)${health.images ? " or pictures" : ""}.`); continue; }
-    if (f.size > MAX_TEXT_FILE) { toast("warn", "File too large", `${f.name} is over 512 KB.`); continue; }
+    if (!isTextFile(f)) { toast("warn", tr("file.notText", "Not a text file"), health.images ? tr("file.notTextPictures", "{name}: attach text files (code, notes, logs, data) or pictures.", {name: f.name})
+                                                              : tr("file.notTextOnly", "{name}: attach text files (code, notes, logs, data).", {name: f.name})); continue; }
+    if (f.size > MAX_TEXT_FILE) { toast("warn", tr("file.big", "File too large"), tr("file.bigText", "{name} is over 512 KB.", {name: f.name})); continue; }
     const r = new FileReader();
     r.onload = () => {
       const text = String(r.result);
-      if (text.includes("\u0000")) { toast("warn", "Not a text file", `${f.name} looks like a binary file.`); return; }
+      if (text.includes("\u0000")) { toast("warn", tr("file.notText", "Not a text file"), tr("file.binaryText", "{name} looks like a binary file.", {name: f.name})); return; }
       attachments.push({kind: "file", name: f.name, text});
       renderAttachments();
     };
@@ -1210,7 +1665,7 @@ function renderAttachments() {
     c.innerHTML = icon(a.kind === "file" ? "attach" : "image", "st-icon st-icon--sm");
     c.append(a.name);
     const x = document.createElement("button");
-    x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", "Remove");
+    x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", tr("file.remove", "Remove"));
     x.innerHTML = icon("trash");
     x.onclick = () => { attachments.splice(i, 1); renderAttachments(); };
     c.appendChild(x);
@@ -1242,22 +1697,30 @@ $("input").addEventListener("paste", (e) => {
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
 
-// ------------------------------------------------------------------ the sampling drawer
+// ------------------------------------------------------------------ the chat settings drawer
 function openDrawer(open) {
   $("drawer").dataset.open = String(open);
   $("drawer").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   if (open) { loadDrawer(); loadShared(); loadMcp(); }
 }
+const checked = (id) => $(id).getAttribute("aria-checked") === "true";
+const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function loadDrawer(s = settings) {
-  for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === s.thinking));
+  syncThinkingUI();
+  const curThink = thinkingForFamily(s.thinking);
+  for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === curThink));
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
   $("s-max").value = s.max; $("s-seed").value = s.seed;
+  $("s-math").setAttribute("aria-checked", String(!!s.math));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
   $("s-esp").setAttribute("aria-checked", String(s.esp !== false));
   $("esp-row").hidden = !projectionLoaded();
   $("s-mcp").setAttribute("aria-checked", String(s.mcp !== false));
   $("s-share").setAttribute("aria-checked", String(sharedOn));
+  $("s-list").setAttribute("aria-checked", String(!!s.chatList));
+  $("s-edit").setAttribute("aria-checked", String(!!s.chatEdit));
+  for (const b of $("s-busy").children) b.setAttribute("aria-checked", String(b.dataset.v === (s.whileBusy || "wait")));
   outputs();
 }
 // "Use for other apps too": the server keeps these settings as every client's defaults (GET/POST /settings)
@@ -1270,7 +1733,12 @@ async function loadShared() {
   $("s-share").setAttribute("aria-checked", String(sharedOn));
 }
 function sharedDefaults(s) {
-  const d = {reasoning_effort: s.thinking};
+  const fam = typeof health !== "undefined" && health ? health.family : null;
+  const eff = fam === "hy4"
+    ? (s.thinking === "none" || s.thinking === "no_think" || s.thinking === "off" ? "none"
+       : (s.thinking === "max" || s.thinking === "xhigh") ? "max" : "high")
+    : (s.thinking === "max" ? "high" : s.thinking);
+  const d = {reasoning_effort: eff};
   if (!(+s.temperature > 0)) d.temperature = 0;
   else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
   if (s.seed) d.seed = +s.seed;
@@ -1295,55 +1763,107 @@ function projectionLoaded() {
 }
 function outputs() {
   const t = +$("s-temp").value;
-  $("o-temp").textContent = t === 0 ? "0 · greedy" : t.toFixed(2);
+  $("o-temp").textContent = t === 0 ? tr("drawer.greedy", "0 · greedy") : t.toFixed(2);
   $("o-topp").textContent = (+$("s-topp").value).toFixed(2);
   $("o-topk").textContent = $("s-topk").value;
-  const sel = [...$("s-thinking").children].find((b) => b.getAttribute("aria-checked") === "true");
-  $("o-thinking").textContent = sel ? {none: "answers right away", low: "short", medium: "medium", high: "thorough (default)"}[sel.dataset.v] : "";
+  const sel = segValue("s-thinking");
+  $("o-thinking").textContent = sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
+    medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough (default)"),
+    max: tr("drawer.thinkMax", "maximum")}[sel] : "";
+  const busyMode = segValue("s-busy");
+  $("o-busy").textContent = {wait: tr("drawer.busyWaitNote", "Send is off until the answer is done, as before."),
+    queue: tr("drawer.busyQueueNote", "Your message waits and goes as soon as the answer is done."),
+    interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
   for (const id of ["s-topp", "s-topk"]) $(id).disabled = t === 0;
 }
 for (const b of $("s-thinking").children) b.onclick = () => { for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
+for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
-$("s-show").onclick = () => $("s-show").setAttribute("aria-checked", String($("s-show").getAttribute("aria-checked") !== "true"));
-$("s-esp").onclick = () => $("s-esp").setAttribute("aria-checked", String($("s-esp").getAttribute("aria-checked") !== "true"));
-$("s-mcp").onclick = () => $("s-mcp").setAttribute("aria-checked", String($("s-mcp").getAttribute("aria-checked") !== "true"));
-$("s-share").onclick = () => $("s-share").setAttribute("aria-checked", String($("s-share").getAttribute("aria-checked") !== "true"));
+for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
+  $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
+}
 $("s-reset").onclick = () => loadDrawer(DEFAULTS);
 $("s-apply").onclick = async () => {
-  const sel = [...$("s-thinking").children].find((b) => b.getAttribute("aria-checked") === "true");
-  settings = {thinking: sel ? sel.dataset.v : "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+  const prev = settings;
+  // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
+  const locked = !!busy || !!panel;
+  settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
-              show: $("s-show").getAttribute("aria-checked") === "true",
-              esp: $("s-esp").getAttribute("aria-checked") === "true",
-              mcp: $("s-mcp").getAttribute("aria-checked") === "true"};
+              math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
+              chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
+              whileBusy: segValue("s-busy") || "wait"};
   store.set("sampling", settings);
-  const share = $("s-share").getAttribute("aria-checked") === "true";
+  StrataMath.reset();                                  // math on or off: every answer is drawn again
+  if (settings.chatList !== !!prev.chatList) await setChatList(settings.chatList, true);
+  if (settings.chatEdit !== !!prev.chatEdit) { clearUndo(); syncActions(); }
+  if (settings.whileBusy === "wait" && pending) releasePending();    // "wait" parks nothing: a waiting message goes back to the box
+  setBusy(!!busy);
+  for (const el of $("chat").querySelectorAll(".st-msg--assistant")) {
+    const m = messages[+el.dataset.i];
+    updateAssistant(el, m, !!busy && busy.msg === m);  // the element send() holds stays the same while an answer streams
+  }
+  const share = checked("s-share");
   openDrawer(false);
   if (share || sharedOn) {
     try {
       await saveShared(share, settings);
-      toast("success", "Sampling saved", share ? "Other apps (omp, API clients) use these settings from their next request."
-                                               : "Other apps use their own settings again.");
+      toast("success", tr("drawer.saved", "Chat settings saved"), share ? tr("drawer.savedShared", "Other apps (omp, API clients) use these settings from their next request.")
+                                                                         : tr("drawer.savedOwn", "Other apps use their own settings again."));
     } catch (e) {
-      toast("error", "Saved here, but not for other apps", e.message, 6000);
+      toast("error", tr("drawer.savedHere", "Saved here, but not for other apps"), e.message, 6000);
     }
     return;
   }
-  toast("success", "Sampling saved", settings.temperature === 0 ? "Greedy: the same question gives the same answer." : "");
+  toast("success", tr("drawer.saved", "Chat settings saved"), settings.temperature === 0 ? tr("drawer.savedGreedy", "Greedy: the same question gives the same answer.") : "");
 };
 $("sampling-btn").onclick = () => openDrawer(true);
 $("drawer-close").onclick = () => openDrawer(false);
 $("scrim").onclick = () => openDrawer(false);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("drawer").dataset.open === "true") openDrawer(false); });
 
+// ------------------------------------------------------------------ language (serve/web/i18n.js)
+// The user's own choice, kept in this browser: English until they pick another. /?lang=de shows one for this visit only.
+const urlLang = new URLSearchParams(location.search).get("lang");
+$("lang").innerHTML = StrataI18n.LANGUAGES.map(([code, name]) => `<option value="${esc(code)}">${esc(name)}</option>`).join("");
+function showLanguage() {
+  $("lang").value = StrataI18n.lang;
+  renderEmptyChat();
+  setSidebar(sidebarOpen, false);
+  outputs();
+  renderChat();
+  setBusy(!!busy);
+  if (lastMetrics) render(lastMetrics);
+}
+$("lang").onchange = async () => {
+  store.set("lang", $("lang").value);
+  await StrataI18n.setLanguage($("lang").value);
+  showLanguage();
+};
+
 // ------------------------------------------------------------------ start
-setBusy(false);
-renderChat();
-const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
-if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
-loadHealth().then(loadMcp).then(() => { if (startQuestion) { $("input").value = startQuestion; send(); } });
-showTab(location.hash.slice(1) || "chat");
-poll();
+async function start() {
+  await StrataI18n.setLanguage(urlLang || store.get("lang", "en"));
+  $("lang").value = StrataI18n.lang;
+  renderEmptyChat();
+  initChats();
+  if (settings.chatList) await setChatList(true, false);       // the saved-chats list is read before the first draw
+  setBusy(false);
+  renderChat();
+  // /?q=... fills the question in and focuses the box; it is never sent from the address (#4221): any page can link here,
+  // and a send would go out with the API key and the MCP tools saved in this browser. The person presses Send.
+  const startQuestion = new URLSearchParams(location.search).get("q");
+  if (startQuestion) {
+    history.replaceState(null, "", location.pathname + location.hash);
+    $("input").value = startQuestion;
+    autosize();
+  }
+  loadHealth().then(loadMcp);
+  showTab(location.hash.slice(1) || "chat");
+  if (startQuestion && tab === "chat") $("input").focus();
+  poll();
+  requestAnimationFrame(fitHeader);
+}
+start();
 
 // ------------------------------------------------------------------ images (POST /v1/images/generations)
 $("img-form").onsubmit = async (ev) => {
@@ -1352,7 +1872,9 @@ $("img-form").onsubmit = async (ev) => {
   if (!prompt) return;
   const body = {prompt, size: $("img-size").value, response_format: "b64_json"};
   if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
+  imageBusy = true;
   $("img-go").disabled = true;
+  paintLive();
   const t0 = performance.now();
   $("img-hint").textContent = "Generating\u2026 (a minute or more on a small GPU)";
   try {
@@ -1374,6 +1896,8 @@ $("img-form").onsubmit = async (ev) => {
     $("img-hint").textContent = "";
     toast("error", "No image", String(e.message || e), 8000);
   } finally {
+    imageBusy = false;
     $("img-go").disabled = false;
+    paintLive();
   }
 };

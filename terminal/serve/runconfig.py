@@ -10,7 +10,6 @@ used from the next start on.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 from pathlib import Path
 
@@ -158,7 +157,7 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
             elif v is not None:
                 a += [flag, str(v)]
             new["args"] = a
-            mine = user_args.set_flag(user_args.capture(new), flag, v)   # a value set here is the person's: it survives setup
+            mine = user_args.set_flag(user_args.capture(new), flag, v)   # a value set here is the person's: it survives setup and the app
             if mine:
                 new[user_args.USER_KEY] = mine
             else:
@@ -174,15 +173,12 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
 
 
 def save(path: str | Path, cfg: dict) -> Path:
-    """The config written whole (a temporary file moved over the old one), the earlier one kept as <name>.bak.
-    Both are 0600: the file holds the API key."""
+    """The config written whole (a temporary file moved over the old one), the earlier one kept as <name>.bak."""
     path = Path(path)
     bak = path.with_name(path.name + ".bak")
     shutil.copyfile(path, bak)
-    os.chmod(bak, 0o600)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-    os.chmod(tmp, 0o600)
     _atomic_mod.replace(tmp, path)
     return bak
 
