@@ -12,8 +12,9 @@ Tools from MCP servers (serve/mcp.py, `"mcp_servers"` in the config or --mcp-con
 ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw.
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
 data, http(s) URLs or local file paths) go through `strata-vision` (the model's mmproj file) and reach the engine as
-embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
-converted to PNG first with Pillow.
+embeddings (`GENI`).  An http(s) URL must resolve to a public address, checked again on every redirect (_require_public),
+so a request cannot use the server to reach what only this computer can.  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF,
+AVIF, ... (agents like omp send WebP) are converted to PNG first with Pillow.
 A request whose prompt alone does not fit the engine's context is REJECTED with 400, never truncated.  When the prompt
 fits but prompt plus max tokens does not (Claude Code asks for 32000, the Harness for 16384), max tokens is shortened to
 the room left (less CTX_SLACK) and the thinking budget follows it; `--no-fit-max-tokens` / `"fit_max_tokens": false`
@@ -37,6 +38,7 @@ import collections
 import base64
 import hashlib
 import hmac
+import ipaddress
 import codecs
 import json
 import math
@@ -3033,7 +3035,7 @@ class StrataEngine:
         try:
             self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
             self.proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):                  # a restart's close() ends stdin: a write then raises ValueError
             raise self._engine_died() from None
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
@@ -3162,6 +3164,57 @@ class StrataEngine:
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
+
+
+def _public_addresses(host: str) -> list[str]:
+    """host's IP addresses, or [] when it does not resolve.  A name that is already an address is that address."""
+    try:
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
+        pass
+    try:
+        return sorted({i[4][0] for i in socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)})
+    except (OSError, UnicodeError):
+        return []
+
+
+def _require_public(url: str) -> None:
+    """Refuse a URL that does not lead to a public host.  An image URL comes from the request, so without this the
+    server fetches whatever it is pointed at on this machine's behalf and hands the bytes back: the link-local
+    metadata address a cloud instance keeps its credentials on, a service on localhost, a host on the LAN."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("only an http or https image URL is fetched")
+    host = parts.hostname
+    if not host:
+        raise ValueError("that image URL has no host")
+    addresses = _public_addresses(host)
+    if not addresses:
+        raise ValueError(f"the host of that image URL does not resolve ({host})")
+    if not all(_is_global(a) for a in addresses):
+        # every address is checked: a name that resolves to one public and one private address must not pass on the
+        # public one, or a later fetch (or a redirect) would reach the private address anyway
+        raise ValueError(f"that image URL points at {host}, which is not a public address; an image URL must be "
+                         "fetchable from the internet")
+
+
+class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Checks every hop.  urllib follows redirects by itself and re-resolves each one, so a URL that passed on the
+    first hop would still reach a private address through a 302; this is asked before each new request is built."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_public(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _is_global(address: str) -> bool:
+    """A routable, public address.  Loopback, link-local (169.254.0.0/16, the cloud metadata address), the private
+    ranges and the IPv6 unique-local ones are all refused, as is anything Python does not consider global."""
+    try:
+        return ipaddress.ip_address(address).is_global
+    except ValueError:
+        return False
 
 
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:
@@ -3522,23 +3575,30 @@ class Vision:
         if path and os.path.isfile(path):
             try:
                 return Path(path).read_bytes()
-            except OSError as e:
-                raise ValueError(f"the image could not be read from {path} ({e})") from None
-        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+            except OSError:
+                # a directory, or a file this user cannot read: say what a file that is not there says, or the two
+                # answers differ and a caller can tell which paths exist on this computer (#audit)
+                pass
+        raise ValueError("the image file could not be read")
 
     @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
-        filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
+        filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection.
+        The host must be public, and that is checked again on every redirect (see _require_public)."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            _require_public(url)
+            opener = urllib.request.build_opener(_PublicRedirectHandler())
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
                 data = r.read(IMAGE_URL_MAX + 1)
         except (OSError, HTTPException) as e:
             raise ValueError(f"the image URL could not be read: {e}") from None
+        except ValueError:
+            raise
         if len(data) > IMAGE_URL_MAX:
             raise ValueError(too_big)
         return data
@@ -7365,7 +7425,26 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+MAX_REQUESTS = 128
+
+
+def max_requests() -> int:
+    """The most requests one server holds threads for at once; past the limit a request is answered 503 before its
+    body is read.  STRATA_MAX_REQUESTS changes it (0: no cap; an unreadable value: the default)."""
+    raw = os.environ.get("STRATA_MAX_REQUESTS")
+    if raw is None:
+        return MAX_REQUESTS
+    try:
+        n = int(raw)
+    except ValueError:
+        return MAX_REQUESTS
+    return n if n > 0 else 0
+
+
 def make_handler(svc: Service):
+    limit = max_requests()
+    slots = threading.Semaphore(limit) if limit else None   # the requests that may hold a thread at once
+
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -7374,10 +7453,19 @@ def make_handler(svc: Service):
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
+        slot_held = False                                   # whether this request holds one of `slots`
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
         def log_message(self, fmt, *args):
             pass
+
+        def handle(self):
+            try:
+                super().handle()
+            finally:
+                if self.slot_held:                          # however the request ended, its slot comes back
+                    self.slot_held = False
+                    slots.release()
 
         def handle_one_request(self):
             self.answer_started = False
@@ -7495,7 +7583,7 @@ def make_handler(svc: Service):
                 return False
             host = self.headers.get("Host")
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
-                return True
+                return self._take_slot()
             print(f"[strata] refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
                   f"answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
                   flush=True)
@@ -7504,6 +7592,25 @@ def make_handler(svc: Service):
                              f"name on purpose? Add it to \"allowed_hosts\" in the config (strata-<model>.json) or to "
                              f"the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
                              f"turns this check off"}})
+            return False
+
+        def _take_slot(self) -> bool:
+            """At most `max_requests()` requests at a time.  Taken after the request line and headers are read and
+            before the body, so an answer over the limit replaces the request the way every early answer does (the
+            drain still drops whatever body follows it).  /health is exempt: a server at its limit must still answer
+            whether it is alive, and it costs no body and no GPU time.  A keep-alive request that already holds a
+            slot keeps it rather than taking a second one."""
+            if self.slot_held or slots is None:
+                return True
+            if self.path.split("?")[0].rstrip("/") in ("/health", "/api/health"):
+                return True
+            if slots.acquire(blocking=False):
+                self.slot_held = True
+                return True
+            self.close_connection = True
+            self._json(503, {"error": {"type": "server_error",
+                                       "message": f"{limit} requests are already in flight; try again shortly "
+                                                  f"(STRATA_MAX_REQUESTS raises the limit)"}})
             return False
 
         def _foreign_page(self, body: bool = True) -> bool:
@@ -7536,6 +7643,8 @@ def make_handler(svc: Service):
             # before the close reaches it, and that request fails with "response ended prematurely" without the
             # server ever reading it (a .NET agent app, 2026-10-03: 25 of ~1000 requests, 1-24 ms after the previous answer).
             self.send_header("Connection", "close")
+            self.send_header("X-Content-Type-Options", "nosniff")   # every response, refusals included: a browser
+            # must not guess a content type for bytes this server hands out (the page's own policy is PAGE_CSP below)
             super().end_headers()
 
         def _watch_client(self, cancel: threading.Event) -> None:
@@ -7680,7 +7789,6 @@ def make_handler(svc: Service):
                 self.send_response(200)
                 self.send_header("Content-Type", {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}[file.suffix])
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Cache-Control", "private, max-age=86400")
                 self.send_header("Cross-Origin-Resource-Policy", "same-origin")
                 self.end_headers()
@@ -10257,7 +10365,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        # the listening socket closes before the engine starts freeing its memory (unpinning tens of GB takes a
+        # while): a new connection is then refused at once instead of sitting in the backlog unanswered until the
+        # process ends
+        httpd.shutdown()
+        try:
+            httpd.socket.close()
+        except OSError:
+            pass
+        closers = [getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):
@@ -10271,6 +10387,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                             cache_drop.drop_after_exit(engine)       # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
                         except Exception as e:  # noqa: BLE001 - never block the exit
                             print(f"[strata] could not release the model files' cache: {e}", flush=True)
+            try:
+                httpd.server_close()                    # the request sockets, then the port is fully released
+            except (OSError, KeyboardInterrupt):
+                pass
         finally:
             if ready_path is not None:
                 ready_file.remove_if_owned(ready_path, svc.instance_id)

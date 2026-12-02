@@ -77,6 +77,21 @@ class Apply(unittest.TestCase):
         self.assertNotIn("mcp_servers", got)
 
 
+class Save(unittest.TestCase):
+    """The run config holds the API key in plain text, so it and its backup are 0600: a world-readable copy makes
+    the key readable to every account on the machine (and on a shared box, to whoever shares the backup folder)."""
+
+    def test_the_written_config_and_its_backup_are_owner_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "strata-x.json"
+            path.write_text(json.dumps(CFG), encoding="utf-8")
+            path.chmod(0o644)                                   # what a plain write leaves: the case being fixed
+            bak = runconfig.save(path, {**CFG, "api_key": "secret"})
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            self.assertEqual(bak.stat().st_mode & 0o077, 0)
+            self.assertEqual(json.loads(bak.read_text(encoding="utf-8"))["api_key"], "")   # the earlier file, whole
+
+
 class Http(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
