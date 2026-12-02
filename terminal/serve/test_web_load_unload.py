@@ -52,7 +52,9 @@ class WebLoadUnloadMarkup(unittest.TestCase):
 
     def test_the_header_row_keeps_the_buttons_on_a_phone(self):
         self.assertIn("#unload-btn", self.css)
-        self.assertIn(".st-header--clip #pill-text", self.css)
+        # the pills are rebuilt as a row by app.js (one per running slot), so the clip rule names the text span,
+        # not one element id
+        self.assertIn(".st-header--clip .st-pill__text", self.css)
         for width in ("955px", "457px", "382px"):
             self.assertIn(f"@media (max-width: {width})", self.css)
 

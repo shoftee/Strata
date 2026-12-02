@@ -196,6 +196,7 @@
   "pending.takeBack": "Take back",
   "pill.connecting": "Connecting…",
   "pill.generating": "Generating · {rate} tok/s",
+  "pill.generatingPlain": "Generating",
   "pill.idle": "Idle",
   "pill.image": "Generating image…",
   "pill.keyNeeded": "API key needed",

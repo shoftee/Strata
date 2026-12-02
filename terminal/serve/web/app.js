@@ -210,6 +210,10 @@ let metricsEpoch = 0;
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
 let metricsHold = null;
 let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps (issue #35)
+// keep the multi-slot view (the header pills and the monitor's slot rows) briefly after running drops below 2, so a
+// request ending and the next starting does not flicker the view back to single
+const MULTI_HOLD_MS = 2000;
+let lastMultiAt = 0;
 function metricsAgree(live, state) {
   const s = (live && live.state) || "";
   if (state === "unloaded") return s === "unloaded";
@@ -244,9 +248,11 @@ async function poll() {
   setTimeout(poll, 1000);
 }
 
+const pillHtml = (state, text) =>
+  `<span class="st-pill" data-state="${state === "error" ? "queued" : state}"><span class="st-pill__dot"></span><span class="st-pill__text">${esc(text)}</span></span>`;
+
 function setPill(state, text) {
-  $("pill").dataset.state = state === "error" ? "queued" : state;
-  $("pill-text").textContent = text;
+  $("pills").innerHTML = pillHtml(state, text);
   // a poll re-sets the sentence every second; refit only when its text changed
   if (text !== lastPillText) { lastPillText = text; fitHeader(); }
 }
@@ -385,27 +391,45 @@ function render(m) {
   // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
   // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image POST in that window is still a load.
   const localLoad = live.state === "unloaded" && (busy != null || imageBusy);
+  // the header pills: one per running slot when several requests run together, held briefly after running drops
+  // below 2 so a turn boundary does not flicker the view back to single
+  let multi = false;
   if (modelOp === "load") {
     setPill("idle", tr("model.loading", "Loading…"));
   } else if (modelOp === "unload") {
     setPill("idle", tr("model.unloading", "Unloading…"));
   } else if (localLoad) {
     setPill("idle", tr("model.loading", "Loading…"));
-  } else if (imageLive(live)) {
-    setPill("reading", tr("pill.image", "Generating image…"));
-  } else if (live.state === "reading") {
-    const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
-    setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
-  } else if (live.state === "generating") {
-    setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}));
-  } else if (live.state === "unloaded") {
-    setPill("idle", tr("pill.unloaded", "Unloaded"));
   } else {
-    setPill("idle", tr("pill.idle", "Idle"));
+    const nowMs = Date.now();
+    if ((live.running || 0) >= 2) lastMultiAt = nowMs;
+    multi = (live.running || 0) >= 2 || nowMs - lastMultiAt < MULTI_HOLD_MS;
+    if (multi) {
+      const pills = (live.slots || []).filter((s) => s.state !== "idle").map((s) => s.state === "reading"
+        ? pillHtml("reading", s.prompt_tokens
+            ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct: Math.round((100 * (s.prompt_read || 0)) / s.prompt_tokens)})
+            : tr("pill.reading", "Reading prompt"))
+        : pillHtml("generating", s.tok_s ? tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(s.tok_s, 1)})
+                                         : tr("pill.generatingPlain", "Generating")));
+      if (live.queued > 0) pills.push(pillHtml("queued", tr("pill.queued", "{n} queued", {n: live.queued})));
+      $("pills").innerHTML = pills.join("") || pillHtml("idle", tr("pill.idle", "Idle"));
+      if (lastPillText !== "\u0000pills") { lastPillText = "\u0000pills"; fitHeader(); }   // refit once, not every poll
+    } else if (imageLive(live)) {
+      setPill("reading", tr("pill.image", "Generating image…"));
+    } else if (live.state === "reading") {
+      const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
+      setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
+    } else if (live.state === "generating") {
+      setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}));
+    } else if (live.state === "unloaded") {
+      setPill("idle", tr("pill.unloaded", "Unloaded"));
+    } else {
+      setPill("idle", tr("pill.idle", "Idle"));
+    }
   }
   modelButton(live);
-  if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+  if (!modelOp && !localLoad && !multi && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.memory, multi);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -425,9 +449,25 @@ function renderConvCache(c) {
   if (c.enabled) {
     $("cc-slots-text").textContent = `${fmt(c.parked)} / ${fmt(c.slots)}`;
     $("cc-slots-bar").style.width = pct(c.parked, c.slots);
-    const budget = c.budget_mib * 1048576;
-    $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
+    const budget = c.budget_bytes || c.budget_mib * 1048576;
+    // used | free | what the engine's own RAM measurement says it cannot fill (the red part at the right end:
+    // a snapshot bigger than the free RAM beside --conversation-cache-min-free-mib is refused parking)
+    const blocked = c.blocked_bytes || 0;
+    $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB${blocked ? ` · ${gb(blocked)} GB unusable` : ""}`;
     $("cc-mem-bar").style.width = pct(c.bytes, budget);
+    const seg = $("cc-mem-block");
+    seg.hidden = !blocked;
+    seg.style.width = pct(blocked, budget);
+    seg.setAttribute("aria-label", blocked ? `Unusable budget: ${gb(blocked)} GB of ${gb(budget)} GB` : "");
+    if (blocked) seg.dataset.tip = tipHtml("Budget the RAM guard blocks", [
+      ["Parked now", `${gb(c.bytes)} GB`],
+      ["Free RAM the engine measured", `${gb(c.ram_available_bytes)} GB (${c.ram_source || "unknown source"})`],
+      ["Kept in reserve", `${gb(c.ram_floor_bytes)} GB`],
+      ["This budget can still take", `${gb(c.free_bytes)} GB`],
+      ["Measured", since(c.ram_at)],
+    ], "A conversation parks only if its snapshot fits beside the reserved RAM, so everything the budget offers " +
+       "beyond that is space no conversation can use while the host is this full - those conversations read their " +
+       "prompt again. Lower --conversation-cache-min-free-mib or free RAM to shrink the red part.");
   }
   $("cc-sum").textContent = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
   const share = c.prompt_tokens ? ` (${fmt((100 * c.reused_tokens) / c.prompt_tokens)}% of all prompt tokens)` : "";
@@ -436,10 +476,12 @@ function renderConvCache(c) {
     ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
     ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
     ["Parked / restored", c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}` : null],
+    ["RAM still parkable", c.ram_available_bytes != null
+      ? `${gb(Math.max(0, c.ram_available_bytes - (c.ram_floor_bytes || 0)))} GB beside ${gb(c.ram_floor_bytes)} GB reserve, ${since(c.ram_at)}` : null],
     ["Last switch", c.enabled ? event : null],
   ]);
   $("cc-note").textContent = c.enabled
-    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
+    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full. The red part at the end of the memory bar is budget the engine measured it cannot fill: a conversation parks only if its snapshot fits beside --conversation-cache-min-free-mib of free RAM."
     : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
 }
 
@@ -452,6 +494,185 @@ function renderTotals(t) {
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
          `${fmt(t.output_tokens)} written${oSpeed}`;
 }
+// ------------------------------------------------------------------ Monitor: memory breakdown + per-slot views
+// one hue per memory type (the --st-mem-* colours in app.css); a segment's kind picks its colour and tooltip
+const MEM_COLOR = {experts: "experts", gpu: "gpu", engine: "engine", conv: "conv", slotres: "slotres",
+                   vision: "vision", server: "server", system: "system", expertcache: "experts", slots: "gpu",
+                   // red and grey, as the System RAM bar uses for the same two things
+                   visiongpu: "engine", othergpu: "system"};
+const memColor = (kind) => `var(--st-mem-${MEM_COLOR[kind] || "system"})`;
+const bytesStr = (b) => (b == null ? "–" : `${gb(b, 2)} GB`);
+// a tooltip's inner HTML: a bold head, label/value rows, an optional note (values are already display strings)
+function tipHtml(head, rows, note) {
+  return `<div class="tip-head">${esc(head)}</div>` +
+    (rows || []).filter((r) => r && r[1] != null).map(([a, b]) => `<div class="tip-row"><span>${esc(a)}</span><span>${esc(b)}</span></div>`).join("") +
+    (note ? `<div class="tip-note">${esc(note)}</div>` : "");
+}
+
+// one floating tooltip, shown for whatever [data-tip] the pointer or keyboard is on. the bars are rebuilt every
+// second, so while a tip is up (tipHover) the render functions skip their rebuild and the element under the cursor stays
+let tipHover = false;
+function showTip(html, x, y) { const t = $("tip"); t.innerHTML = html; t.hidden = false; moveTip(x, y); requestAnimationFrame(() => { if (!t.hidden) t.dataset.show = "1"; }); }
+function moveTip(x, y) {
+  const t = $("tip"); if (t.hidden) return;
+  const r = t.getBoundingClientRect();
+  let left = x + 12, top = y - r.height - 10;
+  if (left + r.width > innerWidth - 8) left = x - r.width - 12;
+  if (left < 8) left = 8;
+  if (top < 8) top = y + 18;
+  t.style.left = `${left}px`; t.style.top = `${top}px`;
+}
+function hideTip() { const t = $("tip"); t.dataset.show = "0"; setTimeout(() => { if (t.dataset.show === "0") t.hidden = true; }, 140); }
+document.addEventListener("pointerover", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return; tipHover = true; showTip(el.dataset.tip, e.clientX, e.clientY); });
+document.addEventListener("pointermove", (e) => { if (tipHover && !$("tip").hidden) moveTip(e.clientX, e.clientY); });
+document.addEventListener("pointerout", (e) => {
+  const el = e.target.closest("[data-tip]"); if (!el) return;
+  if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("[data-tip]") === el) return;
+  tipHover = false; hideTip();
+});
+document.addEventListener("focusin", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return; tipHover = true; const r = el.getBoundingClientRect(); showTip(el.dataset.tip, r.left + r.width / 2, r.top); });
+document.addEventListener("focusout", (e) => { if (e.target.closest("[data-tip]")) { tipHover = false; hideTip(); } });
+window.addEventListener("scroll", () => { if (!$("tip").hidden) hideTip(); }, true);
+
+// one stacked bar + its legend; each segment and legend row carries the same tooltip
+function drawMemBar(barEl, legendEl, total, segs) {
+  const denom = Math.max(total, segs.reduce((a, s) => a + s.bytes, 0), 1);
+  barEl.innerHTML = segs.map((s) => `<button class="mem-seg" style="width:${((100 * s.bytes) / denom).toFixed(2)}%;background:${memColor(s.kind)}" ` +
+    `data-tip="${esc(s.tip)}" tabindex="0" aria-label="${esc(`${s.label}: ${gb(s.bytes)} GB`)}"></button>`).join("");
+  legendEl.innerHTML = segs.map((s) => `<button class="mem-legend__row" data-tip="${esc(s.tip)}" tabindex="0">` +
+    `<span class="mem-dot" style="background:${memColor(s.kind)}"></span>` +
+    `<span class="mem-legend__label">${esc(s.label)}</span><span class="mem-legend__val">${esc(s.val || `${gb(s.bytes)} GB`)}</span></button>`).join("");
+}
+function slotKvTip(mem) {
+  const rows = (mem.slots || []).filter((s) => s.kv_bytes).map((s) => [`Slot ${s.slot}`, `${fmt(s.tokens)} tok · ${gb(s.kv_bytes, 2)} GB`]);
+  return tipHtml("Slot contexts (KV)", rows, null);
+}
+// the batch slots' device sessions: one row per slot with the tokens it holds, plus what the engine carved for
+// each and how many slots there are; the KV tokens themselves live in the pinned copies (the reserve's tooltip)
+function slotCarveTip(mem, carvePer) {
+  const slots = (mem.slots || []);
+  const n = slots.length || (carvePer && Math.round((mem.slot_carve_bytes || 0) / carvePer));
+  const rows = slots.map((s) =>
+    [`Slot ${s.slot} · ${s.state === "idle" ? "idle" : `${fmt(s.tokens)} tok`}`, null]);
+  if (!slots.length && mem.slot_carve_bytes) rows.push(["At load", bytesStr(mem.slot_carve_bytes)]);
+  if (carvePer) rows.push(["Device carveout", `${bytesStr(carvePer)} per slot`]);
+  if (n) rows.push(["Slots", fmt(n)]);
+  return tipHtml("Batch slots (device)", rows,
+    "Carved at load from the card: each slot's session holds its KV residency window, its indexer and " +
+    "recurrence state, and (with --batch-mtp) its drafter's state. The KV tokens live in the slot's full-context " +
+    "copy pinned in RAM: the System RAM bar's \"Batch slot reserve\".");
+}
+// the batch slots' pinned full-context K/V copies, one row per slot: what it holds now against the copy it owns
+function reserveTip(mem, kvSession) {
+  const slots = (mem.slots || []);
+  const rows = slots.length ? slots.map((s) =>
+    [`Slot ${s.slot}`,
+     `${s.state === "idle" ? "idle · " : `${fmt(s.tokens)} tok · `}${kvSession ? `${gb(s.kv_bytes || 0, 2)} / ${gb(kvSession, 2)} GB` : ""}`])
+    : (kvSession ? [["Per slot", bytesStr(kvSession)]] : null);
+  return tipHtml("Batch slot reserve", rows,
+    "Each slot's full-context K/V copy - where its KV tokens live - pinned in RAM from load (KV streaming). It " +
+    "never shrinks or moves with the tokens and is freed only when the model unloads.");
+}
+// the two stacked bars: system RAM split by what holds it, and the card's memory split by type
+function renderMemory(mem, eng) {
+  if (!mem || tipHover) return;
+  const arena = mem.arena_bytes || 0, conv = mem.conv_bytes || 0, vision = mem.vision_bytes || 0, server = mem.server_bytes || 0;
+  const engineRss = mem.engine_rss || 0, expertCache = mem.expert_cache_bytes || 0;
+  const kvTotal = (mem.slots || []).reduce((a, s) => a + (s.kv_bytes || 0), 0);
+  const kvReserve = mem.kv_slot_reserve_bytes || 0;   // the batch slots' pinned full-context K/V copies (KV streaming)
+  const kvSession = mem.kv_session_bytes || 0;
+  const kvStream = kvSession > 0;                     // KV streaming: the K/V's authoritative copy is pinned in RAM
+  const carve = mem.slot_carve_bytes || 0;            // the slots' device sessions, as the engine carved them
+  const carvePer = mem.slot_carve_per_slot || 0;
+  const engineRuntime = Math.max(0, engineRss - arena - conv - kvReserve);
+  const gpuMem = expertCache + (kvStream ? carve : kvTotal);   // the card's device memory: expert cache + what the slots hold on it
+  const segs = [];
+  if (arena) segs.push({kind: "experts", label: "Model experts in RAM", bytes: arena,
+    tip: tipHtml("Model experts in RAM", [["Resident", bytesStr(arena)]], "The expert weights the engine keeps in system RAM (its arena).")});
+  if (mem.unified && gpuMem) {
+    const grows = [["Expert cache", bytesStr(expertCache)]];
+    if (kvStream && carve) grows.push(["Batch slots (device)", bytesStr(carve)]);
+    else if (kvTotal) grows.push(["Slot contexts (KV)", bytesStr(kvTotal)]);
+    segs.push({kind: "gpu", label: "On the graphics card", bytes: gpuMem,
+      tip: tipHtml("Model memory on the graphics card", grows, "This machine shares one pool of RAM, so the card's memory counts as System RAM.")});
+  }
+  if (conv) segs.push({kind: "conv", label: "Conversation cache", bytes: conv,
+    tip: tipHtml("Conversation cache", [["Parked now", bytesStr(conv)], ["Conversations", fmt(mem.conv_parked)], ["Budget", bytesStr(mem.conv_budget_bytes)]], "Whole conversations parked in RAM so a follow-up reuses them.")});
+  if (kvReserve) segs.push({kind: "slotres", label: "Batch slot reserve", bytes: kvReserve, tip: reserveTip(mem, kvSession)});
+  const strataOther = engineRuntime + vision + server;
+  if (strataOther) {
+    const rows = [];
+    if (engineRuntime) rows.push(["Engine residuals", bytesStr(engineRuntime)]);
+    if (vision) rows.push(["Vision encoder", bytesStr(vision)]);
+    if (server) rows.push(["Strata server", bytesStr(server)]);
+    segs.push({kind: "engine", label: "Strata (other)", bytes: strataOther,
+      tip: tipHtml("Strata (other)", rows, "Everything Strata holds in RAM besides the expert arena and the parked conversations: the engine's other memory (non-expert weights, runtime and, with KV streaming, the main session's own pinned K/V copy), the vision encoder and the web server.")});
+  }
+  const accounted = arena + conv + engineRuntime + vision + server + (mem.unified ? gpuMem : 0);
+  const other = Math.max(0, (mem.ram_used || 0) - accounted);
+  if (other) segs.push({kind: "system", label: "System & other apps", bytes: other,
+    tip: tipHtml("System & other apps", [["RAM in use", bytesStr(mem.ram_used)], ["Strata's parts", bytesStr(accounted)]], "The operating system, drivers and other programs: what is left of RAM in use once Strata's parts are subtracted.")});
+  drawMemBar($("ram-bar"), $("ram-legend"), mem.ram_total || 0, segs);
+
+  // Measured per process, so it moves with allocations.
+  const gpuParts = (mem.gpu_bytes || {});
+  const vramTotal = mem.gpu_mem_used || 0;
+  const vsegs = [];
+  if (expertCache) vsegs.push({kind: "expertcache", label: "Expert cache", bytes: expertCache,
+    val: eng && eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(expertCache)} GB` : null,
+    tip: tipHtml("Expert cache in VRAM", [["Resident", bytesStr(expertCache)]], "The experts kept on the card for fast lookup.")});
+  if (!kvStream && kvTotal) vsegs.push({kind: "slots", label: "Slot contexts (KV)", bytes: kvTotal, tip: slotKvTip(mem)});
+  if (carve) vsegs.push({kind: "slotres", label: "Batch slots (device)", bytes: carve, tip: slotCarveTip(mem, carvePer)});
+  const named = vsegs.reduce((a, s) => a + s.bytes, 0);
+  const gpuRest = vramTotal - named - (gpuParts.vision ? gpuParts.vision.total : 0);
+  if (gpuParts.vision && gpuParts.vision.total)
+    vsegs.push({kind: "visiongpu", label: "Vision encoder", bytes: gpuParts.vision.total,
+      tip: tipHtml("Image encoder on the graphics card", [["On the card", bytesStr(gpuParts.vision.total)]])});
+  if (gpuRest > 0) vsegs.push({kind: "othergpu", label: "Other", bytes: gpuRest,
+    tip: tipHtml("Other GPU memory", [["On the card", bytesStr(gpuRest)]])});
+  drawMemBar($("vram-bar"), $("vram-legend"), vramTotal, vsegs);
+}
+// the running slots' context fill, one row each (the single gauge is for one context)
+function renderCtxSlots(live, eng, mem) {
+  if (tipHover) return;
+  const ctx = eng.max_context || 0;
+  const kv = {}; (mem && mem.slots || []).forEach((s) => { kv[s.slot] = s; });
+  const color = {reading: "var(--st-info)", decoding: "var(--st-accent)"};
+  $("ctx-slots").innerHTML = (live.slots || []).map((s) => {
+    const used = s.state === "idle" ? (s.context_tokens || s.held_tokens || 0) : (s.prompt_tokens || 0) + (s.generated || 0);
+    const frac = ctx ? Math.min(1, used / ctx) : 0;
+    const k = kv[s.slot];
+    const tip = tipHtml(`Slot ${s.slot} · ${s.state}`,
+      [["Context", ctx ? `${fmt(used)} / ${fmt(ctx)} tokens` : `${fmt(used)} tokens`],
+       k && k.kv_bytes ? ["KV footprint", `${gb(k.kv_bytes, 2)} GB`] : null,
+       mem && mem.kv_session_bytes ? ["Reserved", `${gb(mem.kv_session_bytes, 2)} GB pinned at load`] : null,
+       s.tok_s ? ["Speed", `${fmt(s.tok_s, 1)} tok/s`] : null]);
+    return `<div class="ctx-slot" data-tip="${esc(tip)}" tabindex="0"><span class="ctx-slot__name">Slot ${s.slot}</span>` +
+      `<div class="ctx-slot__bar"><div style="width:${(frac * 100).toFixed(1)}%;background:${color[s.state] || "var(--st-mem-system)"}"></div></div>` +
+      `<span class="ctx-slot__val">${kfmt(used)}${ctx ? ` / ${ctxfmt(ctx)}` : ""}</span></div>`;
+  }).join("");
+}
+// the running slots' state, one row each, when several requests run together
+function renderStateSlots(live) {
+  if (tipHover) return;
+  const name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle"};
+  $("state-slots").innerHTML = (live.slots || []).map((s) => {
+    const active = s.state !== "idle";
+    const label = s.state === "decoding" && s.phase ? s.phase[0].toUpperCase() + s.phase.slice(1) : (name[s.state] || s.state);
+    const reading = s.state === "reading" && s.prompt_tokens ? Math.min(100, (100 * (s.prompt_read || 0)) / s.prompt_tokens) : null;
+    const pct = s.state === "decoding" && s.max_tokens ? Math.min(100, (100 * (s.generated || 0)) / s.max_tokens)
+      : reading != null ? reading : (active ? 100 : 0);
+    const detail = s.state === "decoding" ? `${fmt(s.generated || 0)} tok${s.tok_s ? ` · ${fmt(s.tok_s, 1)} t/s` : ""}`
+      : reading != null ? `${fmt(s.prompt_read || 0)} / ${fmt(s.prompt_tokens)} tok`
+      : active ? `${fmt(s.prompt_tokens || 0)} tok`
+      : `${fmt(s.context_tokens || s.held_tokens || 0)} tok`;
+    return `<div class="state-slot"><span class="state-slot__name">Slot ${s.slot}</span>` +
+      `<div class="state-slot__mid"><div class="state-slot__top"><span>${esc(label)}</span>` +
+      `<span class="state-slot__val">${esc(detail)}</span></div>` +
+      `<div class="st-progress"><div class="st-progress__bar" style="width:${pct}%;${s.state === "reading" ? "background:var(--st-info)" : ""}"></div></div></div></div>`;
+  }).join("");
+}
+
 /* The machine's PCIe link for the PCIe card: with several cards the one with the slowest link (gpu_pcie_bottleneck, which the server names
    from ONE card: its generation, width and the generation it can reach), else the top-level fields (one card, or a server from before it).
    gen is the generation the link can reach (NVML reports a lower one while a card is idle), cur the one it runs at now. */
@@ -587,55 +808,64 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, multiSlot) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
   const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
   const on = !modelOp && live.queued > 0 ? "queued" : live.state;
-  for (const b of document.querySelectorAll("#state-badges .st-badge")) {
-    const lit = (b.dataset.s === on || b.dataset.s === live.state) && !(starting && b.dataset.s === "unloaded");
-    b.classList.toggle("on", lit);
-  }
-  const prog = $("state-progress");
-  let label = "Waiting for a request", detail = "", pct = 0;
-  if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
-    label = "Loading";
-    delete prog.dataset.tone;
-    detail = "The model is loading.";
-  } else if (imageNow && (live.state === "unloaded" || live.state === "reading" || live.state === "generating" || live.state === "idle")) {
-    label = live.state === "unloaded" ? "Loading" : "Generating image";
-    delete prog.dataset.tone;
-    detail = live.state === "unloaded" ? "The model is loading." : "An image is generating. It finishes on its own.";
-  } else if (modelOp === "unload") {
-    label = "Unloading";
-    delete prog.dataset.tone;
-    detail = "Freeing the GPU.";
-  } else if (live.state === "reading") {
-    label = "Reading prompt";
-    prog.dataset.tone = "info";
-    if (live.prompt_total) {
-      pct = (100 * live.prompt_read) / live.prompt_total;
-      detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
-    } else {
-      detail = `${fmt(live.prompt_tokens)} tokens`;
+  // when several slots run at once the slot rows carry the state instead of the one progress bar; any slot's state
+  // lights its badge (the engine calls decoding "decoding", the badge's key is "generating")
+  const multiView = multiSlot && !modelOp && !starting;
+  const lit = new Set([on, live.state]);
+  if (multiView) for (const s of live.slots || []) lit.add(s.state === "decoding" ? "generating" : s.state);
+  for (const b of document.querySelectorAll("#state-badges .st-badge"))
+    b.classList.toggle("on", lit.has(b.dataset.s) && !(starting && b.dataset.s === "unloaded"));
+  $("state-single").hidden = multiView;
+  $("state-slots").hidden = !multiView;
+  if (multiView) {
+    renderStateSlots(live);
+  } else {
+    const prog = $("state-progress");
+    let label = "Waiting for a request", detail = "", pct = 0;
+    if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
+      label = "Loading";
+      delete prog.dataset.tone;
+      detail = "The model is loading.";
+    } else if (imageNow && (live.state === "unloaded" || live.state === "reading" || live.state === "generating" || live.state === "idle")) {
+      label = live.state === "unloaded" ? "Loading" : "Generating image";
+      delete prog.dataset.tone;
+      detail = live.state === "unloaded" ? "The model is loading." : "An image is generating. It finishes on its own.";
+    } else if (modelOp === "unload") {
+      label = "Unloading";
+      delete prog.dataset.tone;
+      detail = "Freeing the GPU.";
+    } else if (live.state === "reading") {
+      label = "Reading prompt";
+      prog.dataset.tone = "info";
+      if (live.prompt_total) {
+        pct = (100 * live.prompt_read) / live.prompt_total;
+        detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
+      } else {
+        detail = `${fmt(live.prompt_tokens)} tokens`;
+      }
+    } else if (live.state === "generating") {
+      label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
+      delete prog.dataset.tone;
+      pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
+      detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
+    } else if (live.state === "unloaded") {
+      label = "Unloaded";
+      delete prog.dataset.tone;
+      detail = "Load brings it back. A message does too.";
+    } else if (last) {
+      delete prog.dataset.tone;
+      detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
     }
-  } else if (live.state === "generating") {
-    label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
-    delete prog.dataset.tone;
-    pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
-    detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
-  } else if (live.state === "unloaded") {
-    label = "Unloaded";
-    delete prog.dataset.tone;
-    detail = "Load brings it back. A message does too.";
-  } else if (last) {
-    delete prog.dataset.tone;
-    detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
+    $("state-label").textContent = label;
+    $("state-detail").textContent = detail;
+    $("state-bar").style.width = `${pct}%`;
   }
-  $("state-label").textContent = label;
-  $("state-detail").textContent = detail;
-  $("state-bar").style.width = `${pct}%`;
 
   // the eight cards
   // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
@@ -662,10 +892,13 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   setMetric("gpu", hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
             multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? "not available" : ""));
   spark("sp-gpu", h.gpu_util, 100);
-  setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
+  // measured per process, so it moves with allocations; no "/ total": gpu_mem_total is the card's own memory, not a
+  // ceiling for what Strata may hold on it.  no expert count under it either: that labels the bar's own segment below.
+  const vramUsed = mem && mem.gpu_mem_used != null ? mem.gpu_mem_used : hw.gpu_mem_used;
+  setMetric("vram", vramUsed == null ? null : gb(vramUsed), "GB",
             multi ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`))
-                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : ""));
-  spark("sp-vram", h.gpu_mem_used, hw.gpu_mem_total);
+                  : st.gpu_note ? st.gpu_note : "");
+  spark("sp-vram", mem && mem.gpu_used_hist || h.gpu_mem_used, vramUsed ? Math.max(vramUsed, 1) : null);
   // #5457: a card the server cannot read (a Mac has no temperature or power without root and no PCIe link; a Windows AMD card)
   // says so, with the server's own reason, whether or not the GPU has a name
   const unread = (v) => v == null && !multi && !!st.gpu_note;
@@ -741,15 +974,16 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     ? avg.map(([k, v, tip]) => `<span class="mf-k" title="${esc(tip)}">${esc(k)}</span><span class="mf-v">${esc(v)}</span>`).join("")
     : `<span class="mf-k mf-k--wide">Averages start with the first request.</span>`;
 
-  // context fill (#4636): the running request in its parts, else the last one
-  renderContext(live, eng, last, on);
-  const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
-  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
-  $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
+  // context fill (#4636): the running request in its parts, else the last one; while several slots run, one bar each
+  $("ctx-single").hidden = multiSlot;
+  $("ctx-slots").hidden = !multiSlot;
+  if (multiSlot) renderCtxSlots(live, eng, mem); else renderContext(live, eng, last, on);
+  // the memory bars: system RAM split by what holds it, and the card's memory split by type
+  // the figure beside the bar title is the total the bar is drawn against, not one segment of it
+  $("slots-text").textContent = mem && mem.gpu_mem_used != null ? `${gb(mem.gpu_mem_used)} GB`
+                          : eng.expert_cache_mib ? `${gb((eng.expert_cache_mib || 0) * 1048576)} GB` : "–";
   $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
-  const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
-  $("ram-bar").style.width = `${ramPct}%`;
-  if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
+  renderMemory(mem, eng);                   // the two stacked bars: RAM by holder, card memory by type
   $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
   $("temp-bar").style.width = hw.gpu_temp == null ? "0%" : `${Math.min(100, hw.gpu_temp)}%`;
 

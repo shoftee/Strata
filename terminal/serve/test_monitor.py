@@ -1,5 +1,6 @@
 """Request inspection through HTTP; no native model or GPU is required."""
 import json
+import tempfile
 import threading
 import time
 import unittest
@@ -7,6 +8,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from serve.frontend import ChatTemplate
@@ -234,6 +236,16 @@ class ConversationCacheCard(unittest.TestCase):
     PARK = ("strata serve: conversation cache: parked 5000 tokens in 12.0 ms; parked=1 bytes=104857600 evictions=0 "
             "snapshot_bytes=104857600 reused_kv_bytes=0\n")
     RESTORE = "strata serve: conversation cache: restored 4000 tokens (exact) in 30.0 ms; parked=2 bytes=209715200\n"
+    # engine 0.1.46+ puts the guard's own reading on the line it decided with, in machine-readable keys
+    PARK_RAM = ("strata serve: conversation cache: parked 116000 tokens in 90.0 ms; parked=2 bytes=2413748224 "
+                "evictions=3 snapshot_bytes=2413748224 reused_kv_bytes=0; ram_available_mib=6643 ram_floor_mib=1024 "
+                "ram_source=cgroup\n")
+    REFUSED = ("strata serve: conversation cache: skip parking (physical RAM admission; need 3870 MiB plus 1024 MiB "
+               "floor, 6643 MiB available, source cgroup; evicting all 2 parked conversations (2304 MiB) would not be "
+               "enough, keeping them all; ram_available_mib=6643 ram_floor_mib=1024 ram_source=cgroup)\n")
+    UNKNOWN = ("strata serve: conversation cache: skip parking (physical RAM admission; need 3870 MiB plus 1024 MiB "
+               "floor, RAM telemetry unavailable; evicting all 0 parked conversations (0 MiB) would not be enough, "
+               "keeping them all; ram_available_mib=-1 ram_floor_mib=1024 ram_source=none)\n")
 
     def test_the_log(self):
         from serve.server import ConvCacheLog
@@ -254,6 +266,54 @@ class ConversationCacheCard(unittest.TestCase):
             self.assertEqual(c.poll(str(log), start)["parked"], 1)
             self.assertEqual(c.poll(str(log), log.stat().st_size)["parked"], 0)   # the engine started again
             self.assertEqual(c.poll(None, None)["parked"], 0)
+
+    def test_the_ram_guard_reading(self):
+        from serve.server import ConvCacheLog
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text("", encoding="utf-8")
+            c = ConvCacheLog()
+            self.assertIsNone(c.poll(str(log), 0)["ram_available_bytes"])     # nothing has been measured yet
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(self.PARK)                                            # an engine without the keys
+            st = c.poll(str(log), 0)
+            self.assertEqual((st["parked"], st["ram_available_bytes"]), (1, None))   # the card shows no red part
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(self.REFUSED)
+            st = c.poll(str(log), 0)
+            self.assertEqual((st["ram_available_bytes"], st["ram_floor_bytes"], st["ram_source"]),
+                             (6643 * 1048576, 1024 * 1048576, "cgroup"))
+            self.assertIsNotNone(st["ram_at"])
+            self.assertEqual(st["parked"], 1)                             # a refusal evicted nothing and parked nothing
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(self.PARK_RAM)
+            self.assertEqual(c.poll(str(log), 0)["bytes"], 2413748224)     # the park's own keys stay the freshest
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(self.UNKNOWN)
+            st = c.poll(str(log), 0)                                       # -1 is "could not measure", not "no room"
+            self.assertIsNone(st["ram_available_bytes"])
+            self.assertIsNone(st["ram_floor_bytes"])
+            self.assertIsNone(st["ram_source"])
+
+    def test_the_budget_split(self):
+        from serve.server_parts.engines import conversation_budget_parts
+        MiB = 1048576
+        parked = {"bytes": 2304 * MiB}                               # --conversation-cache-mib 12288, 2304 MiB in
+        p = conversation_budget_parts(parked, 12288 * MiB)
+        self.assertEqual((p["used_bytes"], p["free_bytes"], p["blocked_bytes"]),
+                         (2304 * MiB, 9984 * MiB, None))                    # never measured: no unusable part
+        parked.update(ram_available_bytes=6643 * MiB, ram_floor_bytes=1024 * MiB)
+        p = conversation_budget_parts(parked, 12288 * MiB)
+        self.assertEqual((p["free_bytes"], p["blocked_bytes"]), (5619 * MiB, 4365 * MiB))   # 6643 - 1024 fits, the rest cannot
+        self.assertEqual(p["used_bytes"] + p["free_bytes"] + p["blocked_bytes"], 12288 * MiB)
+        parked.update(ram_available_bytes=20000 * MiB)                      # more RAM free than the budget
+        self.assertEqual(conversation_budget_parts(parked, 12288 * MiB)["blocked_bytes"], 0)
+        parked.update(ram_available_bytes=900 * MiB)                        # under the floor: nothing may grow
+        p = conversation_budget_parts(parked, 12288 * MiB)
+        self.assertEqual((p["free_bytes"], p["blocked_bytes"]), (0, 9984 * MiB))
+        parked.update(bytes=12288 * MiB)                                    # a full cache has no left to block
+        p = conversation_budget_parts(parked, 12288 * MiB)
+        self.assertEqual((p["used_bytes"], p["free_bytes"], p["blocked_bytes"]), (12288 * MiB, 0, 0))
 
     SKIPS = [
         "strata serve: conversation cache: skip parking (12 tokens, below the 512 minimum ...)\n",
@@ -323,6 +383,8 @@ class ConversationCacheCard(unittest.TestCase):
                 c = json.loads(r.read())["conversation_cache"]
             self.assertEqual((c["enabled"], c["budget_mib"], c["slots"], c["parked"], c["requests"]),
                              (True, 8192, 4, 0, 0))
+            self.assertEqual((c["used_bytes"], c["free_bytes"], c["blocked_bytes"]),
+                             (0, 8192 * 1048576, None))     # nothing parked and nothing measured: no unusable part
             req = urllib.request.Request(base + "/v1/chat/completions", headers={"Content-Type": "application/json"},
                                          data=json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode())
             with urllib.request.urlopen(req, timeout=10) as r:
@@ -344,6 +406,276 @@ class ConversationCacheCard(unittest.TestCase):
         for el in ("cc-card", "cc-slots-text", "cc-mem-text", "cc-facts", "cc-note"):
             self.assertIn(f'id="{el}"', html)
             self.assertIn(f'"{el}"', js)
+
+    def test_the_budget_bar_draws_used_free_and_the_unusable_part_in_that_order(self):
+        """The RAM bar is three segments, left to right: what is parked, what the engine could still park, and the
+        red part at the end that its own measurement says it cannot fill."""
+        web = Path(__file__).parent / "web"
+        html, js = (web / "index.html").read_text(encoding="utf-8"), (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn('<div class="st-progress st-progress--stacked">', html)
+        for el in ("cc-mem-bar", "cc-mem-free", "cc-mem-block"):
+            self.assertIn(f'id="{el}"', html)
+        # used, then the free track, then the blocked segment: the order they are drawn in is the markup's order
+        bar, free, block = (html.index('id="cc-mem-bar"'), html.index('id="cc-mem-free"'), html.index('id="cc-mem-block"'))
+        self.assertTrue(bar < free < block)
+        self.assertIn('$("cc-mem-block")', js)
+        self.assertIn("seg.style.width = pct(blocked, budget)", js)
+        self.assertIn("Budget the RAM guard blocks", js)          # the tooltip that explains the red
+        css = (web / "components.css").read_text(encoding="utf-8")
+        self.assertIn(".st-progress--stacked{display:flex}", css)
+        self.assertIn(".st-progress__block", css)
+        self.assertIn("var(--st-danger)", css)
+
+    def test_the_slot_cards_keep_the_engine_word_for_a_running_slot(self):
+        """A running slot is "decoding" in the payload (`slots_view`) and the slot rows say the same; the page maps
+        that word onto the badge and pill key "generating" (`live.state`'s word) rather than renaming the row.
+        Upstream's card names and colours follow "generating", so the mapping lives in the one place that reads slots."""
+        web = Path(__file__).parent / "web"
+        html, js = (web / "index.html").read_text(encoding="utf-8"), (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn('data-s="generating"', html)               # the badge key stays upstream's word
+        self.assertIn('s.state === "decoding" ? "generating" : s.state', js)   # the single mapping, in the badge lit-set
+        self.assertIn('name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle"}', js)   # the rows themselves
+        self.assertIn('live.state === "generating"', js)
+        css = (web / "components.css").read_text(encoding="utf-8")
+        self.assertIn('.st-pill[data-state="generating"] .st-pill__dot', css)
+        self.assertIn(".st-badge--generating", css)
+
+
+class MemoryBreakdown(unittest.TestCase):
+    """The Monitor's RAM / VRAM breakdown: /metrics' "memory" carries measured (process RSS) and engine-reported
+    figures; the web app splits each bar into one coloured segment per type, with a per-item tooltip."""
+
+    HW = {"ram_total": 128 * 2**30, "ram_used": 100 * 2**30, "gpu_mem_used": 20 * 2**30, "gpu_mem_total": 24 * 2**30}
+    PARKED = {"parked": 3, "bytes": 5 * 2**30, "snapshot_bytes": 1024 * 2**20, "snapshot_tokens": 4096}   # 262144 B/token
+
+    def service(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "ok", max_context=4096)
+        engine.info = {"arena_mib": 40960, "expert_cache_mib": 20480, "vram_free_mib": 4096, "conversation_cache_mib": 8192}
+        return Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+
+    def test_the_figures(self):
+        svc = self.service()
+        m = svc._memory(self.HW, self.PARKED)
+        self.assertEqual(m["arena_bytes"], 40960 * 2**20)
+        self.assertEqual(m["expert_cache_bytes"], 20480 * 2**20)
+        self.assertEqual(m["conv_bytes"], 5 * 2**30)
+
+    def test_the_unified_flag_comes_from_the_engine(self):
+        svc = self.service()
+        self.assertFalse(svc._memory(self.HW, self.PARKED)["unified"])
+        svc.engine.info["unified"] = 1
+        self.assertTrue(svc._memory(self.HW, self.PARKED)["unified"])
+        svc.engine.info["unified"] = 0
+        self.assertFalse(svc._memory({**self.HW, "gpu_mem_total": 512 * 2**20}, self.PARKED)["unified"])
+
+    def test_slots_report_their_tokens(self):
+        svc = self.service()
+        svc.engine.slots_view = lambda: [{"slot": 0, "state": "idle", "held_tokens": 1000},
+                                         {"slot": 1, "state": "decoding", "prompt_tokens": 500, "generated": 20}]
+        slots = svc._memory(self.HW, self.PARKED)["slots"]
+        self.assertEqual([(s["tokens"], s["kv_bytes"]) for s in slots], [(1000, None), (520, None)])
+
+    def test_slot_kv_is_exact_when_the_engine_gives_the_per_token_size(self):
+        svc = self.service()
+        svc.engine.info["kv_bytes_per_token"] = 12672
+        svc.engine.slots_view = lambda: [{"slot": 0, "state": "idle", "context_tokens": 1000},
+                                         {"slot": 1, "state": "decoding", "prompt_tokens": 500, "generated": 20}]
+        slots = svc._memory(self.HW, self.PARKED)["slots"]
+        self.assertEqual([(s["tokens"], s["kv_bytes"]) for s in slots], [(1000, 12672000), (520, 6589440)])
+
+    def test_batch_slots_reserve_their_pinned_kv(self):
+        """KV streaming: every session - the main one and each batch slot - pins a full-context K/V copy in RAM at
+        load (session_init -> qsa_state_init) that never returns until the engine exits; the Monitor's RAM bar gets
+        the slots' share as its own segment, not inside the engine's other RSS."""
+        svc = self.service()
+        svc.engine.info = {"kv_bytes_per_token": 12672, "context": 262144, "batch_slots": 2, "kv_resident": 32768}
+        m = svc._memory(self.HW, self.PARKED)
+        self.assertEqual(m["kv_session_bytes"], 12672 * 262144)
+        self.assertEqual(m["kv_slot_reserve_bytes"], 2 * 12672 * 262144)
+
+    def test_no_reserve_without_kv_streaming_or_slots(self):
+        """Without `--kv-resident` the K/V lives in the VRAM pools, so there is nothing pinned per session to show."""
+        svc = self.service()
+        svc.engine.info = {"kv_bytes_per_token": 12672, "context": 262144, "batch_slots": 2}
+        m = svc._memory(self.HW, self.PARKED)
+        self.assertIsNone(m["kv_session_bytes"])
+        self.assertIsNone(m["kv_slot_reserve_bytes"])
+        svc.engine.info = {"kv_bytes_per_token": 12672, "context": 262144, "kv_resident": 32768}
+        m = svc._memory(self.HW, self.PARKED)
+        self.assertIsNone(m["kv_slot_reserve_bytes"])
+
+    def test_the_slots_device_carveouts_come_from_the_engine_log(self):
+        from serve.server import SlotCarveLog
+        SESSION = "strata generate: --batch: 2 slot sessions on CUDA0 (0.95 GiB each); 101.77 GiB free\n"
+        DRAFTER = "strata generate: --batch-mtp: 2 slot drafters on CUDA0 (15 MiB of private K/V state and buffers each, sharing the solo drafter's weights); 100.95 GiB free there\n"
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text("an earlier run with --batch: 4 slot sessions on CUDA0 (0.50 GiB each);\n", encoding="utf-8")
+            start = log.stat().st_size                 # this run starts here: the earlier run's carves are not counted
+            c = SlotCarveLog()
+            self.assertIsNone(c.poll(str(log), start)["sessions"] or None)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(SESSION)
+            st = c.poll(str(log), start)
+            self.assertEqual(st["sessions"], 2)
+            self.assertEqual(st["per_slot_bytes"], round(0.95 * (1 << 30)))
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(DRAFTER)
+            st = c.poll(str(log), start)
+            self.assertEqual(st["drafter_bytes"], 15 * 1048576)
+            self.assertIsNone(SlotCarveLog().poll(None, None)["sessions"] or None)   # no log seen: nothing to show
+
+    def test_memory_carries_the_slot_carveouts(self):
+        from serve.server import SlotCarveLog  # noqa: F401 - the class the figures come from
+        svc = self.service()
+        svc.engine.info = {"kv_bytes_per_token": 12672, "context": 262144, "batch_slots": 2, "kv_resident": 32768}
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text("strata generate: --batch: 2 slot sessions on CUDA0 (0.95 GiB each); 101.77 GiB free\n"
+                           "strata generate: --batch-mtp: 2 slot drafters on CUDA0 (15 MiB of private K/V state and "
+                           "buffers each, sharing the solo drafter's weights); 100.95 GiB free there\n", encoding="utf-8")
+            svc.engine.log_path = str(log)
+            svc.engine.log_start = 0
+            m = svc._memory(self.HW, self.PARKED)
+        self.assertEqual(m["slot_carve_per_slot"], round(0.95 * (1 << 30)) + 15 * 1048576)
+        self.assertEqual(m["slot_carve_bytes"], m["slot_carve_per_slot"] * 2)
+        fresh = self.service()                       # a service that never saw the engine print its carves
+        fresh.engine.info = svc.engine.info
+        self.assertIsNone(fresh._memory(self.HW, self.PARKED)["slot_carve_bytes"])
+
+    def test_the_ram_bar_shows_the_slot_reserve_as_its_own_segment(self):
+        web = Path(__file__).parent / "web"
+        js = (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn('kind: "slotres", label: "Batch slot reserve"', js)
+        self.assertIn("engineRss - arena - conv - kvReserve", js)
+        self.assertIn('slotres: "slotres"', js)
+
+    def test_the_vram_bar_shows_the_carveouts_and_drops_the_spilled_kv(self):
+        """With KV streaming the K/V's authoritative copy is pinned in RAM, so the card's bar names the slots' device
+        carveouts instead; without streaming the used-KV segment stays as before."""
+        web = Path(__file__).parent / "web"
+        js = (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn('label: "Batch slots (device)"', js)
+        self.assertIn("function slotCarveTip", js)
+        self.assertIn('rows.push(["Device carveout"', js)
+        self.assertIn('rows.push(["Slots", fmt(n)]', js)
+        self.assertIn("function reserveTip", js)
+        self.assertIn("kvStream ? carve : kvTotal", js)
+        self.assertIn('if (!kvStream && kvTotal) vsegs.push({kind: "slots"', js)
+        self.assertIn('if (kvStream && carve) grows.push(["Batch slots (device)"', js)
+
+    def test_metrics_carries_memory(self):
+        svc = self.service()
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
+                mem = json.loads(r.read())["memory"]
+            self.assertEqual(mem["arena_bytes"], 40960 * 2**20)
+            self.assertIn("slots", mem)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_the_sparkline_follows_the_same_figure_as_the_tile(self):
+        """The tile reads the measured figure, so its sparkline has to be the history of that same figure: the
+        sampler's own gpu_mem_used series is the driver's whole-card reading, which is a different memory on a card
+        that shares memory with the CPU."""
+        from serve import telemetry
+        svc = self.service()
+        svc.engine.proc = SimpleNamespace(pid=4242)
+        with mock.patch.object(telemetry, "drm_memory_bytes",
+                               lambda pid: {"gtt": 40 << 30, "total": 40 << 30} if pid == 4242 else {}):
+            first = svc._memory(self.HW, self.PARKED)["gpu_mem_used"]
+            hist = svc._memory(self.HW, self.PARKED)["gpu_used_hist"]
+        self.assertEqual(first, 40 << 30)
+        self.assertEqual(hist, [first, first])
+        web = Path(__file__).parent / "web"
+        js = (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn('spark("sp-vram", mem && mem.gpu_used_hist', js)
+
+    def test_the_vram_bar_uses_the_system_ram_colours_for_the_encoder_and_the_rest(self):
+        """The VRAM bar's two measured parts keep the colours the System RAM bar uses for the same things: the encoder
+        red (it is a row of "Strata (other)" there), the remainder grey (as "System & other apps")."""
+        web = Path(__file__).parent / "web"
+        js = (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn('visiongpu: "engine"', js)
+        self.assertIn('othergpu: "system"', js)
+        self.assertIn('kind: "visiongpu", label: "Vision encoder"', js)
+        self.assertIn('kind: "othergpu", label: "Other"', js)
+
+    def test_the_vram_label_reads_the_total_not_the_expert_cache(self):
+        """The bar is drawn against everything Strata holds on the card, so the figure beside its title says the same:
+        it used to show eng.expert_cache_mib, which is one segment of it, next to a bar drawn to a different total."""
+        js = (Path(__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('mem && mem.gpu_mem_used != null ? `${gb(mem.gpu_mem_used)} GB`', js)
+
+    def test_the_vram_total_is_what_strata_holds_not_the_startup_pool(self):
+        """The bar's total used to be max(gpu_mem_total, expert_cache + vram_free_bytes): the driver's dedicated VRAM
+        (a 512 MiB carve-out on a card sharing memory with the CPU) or, failing that, the pool the engine sized its
+        cache against at startup - a figure frozen at that moment. It is now the sum of what the engine and the image
+        encoder hold on the card, measured per process, so it follows the allocations."""
+        from serve import telemetry
+        svc = self.service()
+        with mock.patch.object(telemetry, "drm_memory_bytes", lambda pid: {} if pid != 4242 else {"vram": 8 << 30, "gtt": 32 << 30, "total": 40 << 30}):
+            svc.engine.proc = SimpleNamespace(pid=4242)
+            m = svc._memory(self.HW, self.PARKED)
+        self.assertEqual(m["gpu_mem_used"], 40 << 30)          # not 20 << 30 (the driver), not 53 GiB (the pool)
+        self.assertEqual(m["gpu_mem_used_hw"], 20 << 30)      # the driver's own reading, kept beside it
+        self.assertEqual(m["gpu_bytes"]["engine"], {"vram": 8 << 30, "gtt": 32 << 30, "total": 40 << 30})
+        self.assertIsNone(m["gpu_bytes"]["vision"])
+
+    def test_both_processes_are_counted_apart(self):
+        from serve import telemetry
+        svc = self.service()
+        one, two = 4242, 4343
+        svc.engine.proc = SimpleNamespace(pid=one)
+        svc.vision = SimpleNamespace(proc=SimpleNamespace(pid=two))
+        with mock.patch.object(telemetry, "drm_memory_bytes",
+                               lambda pid: {one: {"gtt": 39 << 30, "total": 39 << 30},
+                                            two: {"gtt": 1460 << 20, "total": 1460 << 20}}.get(pid, {})):
+            m = svc._memory(self.HW, self.PARKED)
+        self.assertEqual(m["gpu_mem_used"], (39 << 30) + (1460 << 20))
+        self.assertEqual(m["gpu_bytes"]["vision"]["gtt"], 1460 << 20)
+
+    def test_the_reader_splits_the_kernel_figures_and_counts_a_client_once(self):
+        """drm-memory-vram is dedicated VRAM, -gtt system RAM the GPU is using, -cpu host RAM mapped for it: one split
+        for both kinds of card. A DRM client reachable through several fds is counted once, and a process with no DRM
+        fd at all gives {} - never a zero, which would read as "holds nothing"."""
+        from serve import telemetry
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "4242" / "fdinfo"
+            root.mkdir(parents=True)
+            one = "drm-driver:\tamdgpu\ndrm-client-id:\t16\ndrm-memory-vram:\t36312 KiB\ndrm-memory-gtt:\t40982532 KiB\n"
+            (root / "7").write_text(one)
+            (root / "9").write_text(one)                       # the same client under a second fd
+            (root / "3").write_text("pos:\t0\nflags:\t02000002\n")   # not a DRM client
+            with mock.patch.object(telemetry.os, "listdir", lambda p: ["3", "7", "9"]), \
+                 mock.patch("builtins.open", side_effect=lambda p, **k: (root / Path(p).name).open() if "fdinfo" in p
+                            else open(p, **k)):
+                got = telemetry.drm_memory_bytes(4242)
+        self.assertEqual(got["vram"], 36312 * 1024)
+        self.assertEqual(got["gtt"], 40982532 * 1024)
+        self.assertEqual(got["total"], (36312 + 40982532) * 1024)
+        self.assertEqual(telemetry.drm_memory_bytes(None), {})
+        self.assertEqual(telemetry.drm_memory_bytes(999999), {})      # no such process
+
+    def test_no_kernel_reporting_leaves_the_tile_empty_rather_than_zero(self):
+        from serve import telemetry
+        svc = self.service()
+        svc.engine.proc = SimpleNamespace(pid=4242)
+        with mock.patch.object(telemetry, "drm_memory_bytes", lambda pid: {}):
+            m = svc._memory(self.HW, self.PARKED)
+        self.assertIsNone(m["gpu_mem_used"])                   # a dash, not a false "nothing on the card"
+
+    def test_the_bars_are_on_the_page(self):
+        web = Path(__file__).parent / "web"
+        html, js = (web / "index.html").read_text(encoding="utf-8"), (web / "app.js").read_text(encoding="utf-8")
+        for el in ("ram-bar", "ram-legend", "vram-bar", "vram-legend", "ctx-slots", "state-slots", "tip"):
+            self.assertIn(f'id="{el}"', html)
+            self.assertIn(f'"{el}"', js)
+        self.assertIn("renderMemory", js)                          # the JS builds the stacked bars from "memory"
 
 
 if __name__ == "__main__":

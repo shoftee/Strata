@@ -178,6 +178,7 @@
   "pending.takeBack": "Retirar",
   "pill.connecting": "Conectando…",
   "pill.generating": "Escrevendo · {rate} tok/s",
+  "pill.generatingPlain": "Escrevendo",
   "pill.idle": "Ocioso",
   "pill.image": "Gerando imagem…",
   "pill.keyNeeded": "Falta a chave de API",

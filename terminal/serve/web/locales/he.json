@@ -201,6 +201,7 @@
   "pending.takeBack": "ביטול השליחה",
   "pill.connecting": "מתחבר…",
   "pill.generating": "יוצר · {rate} tok/s",
+  "pill.generatingPlain": "יוצר",
   "pill.idle": "לא פעיל",
   "pill.image": "יוצר תמונה…",
   "pill.keyNeeded": "נדרש מפתח API",

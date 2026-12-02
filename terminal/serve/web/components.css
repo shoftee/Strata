@@ -13,12 +13,15 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-header__brand{font-weight:900;font-size:var(--st-fs-lg);letter-spacing:-.01em}
 .st-header__spacer{flex:1}
 
-/* status pill */
-.st-pill{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-radius:var(--st-r-pill);border:1px solid var(--st-line);background:var(--st-surface-2);font-size:var(--st-fs-sm);font-weight:500;color:var(--st-ink-soft);font-variant-numeric:tabular-nums}
+/* status pills: one per running slot when several requests run together, one for the whole engine otherwise */
+.st-pills{min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:8px;container-type:inline-size;container-name:pills}
+.st-pill{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-radius:var(--st-r-pill);border:1px solid var(--st-line);background:var(--st-surface-2);font-size:var(--st-fs-sm);font-weight:500;color:var(--st-ink-soft);font-variant-numeric:tabular-nums;white-space:nowrap}
 .st-pill__dot{width:8px;height:8px;border-radius:50%;background:var(--st-ink-muted)}
 .st-pill[data-state="generating"] .st-pill__dot{background:var(--st-accent);box-shadow:0 0 0 4px var(--st-accent-tint)}
 .st-pill[data-state="reading"] .st-pill__dot{background:var(--st-info);box-shadow:0 0 0 4px var(--st-info-tint)}
 .st-pill[data-state="queued"] .st-pill__dot{background:var(--st-warn)}
+/* collapse the pills to their dots when their own box gets too narrow, not when the viewport does */
+@container pills (max-width: 360px) { .st-pill__text { display: none; } }
 
 /* tabs */
 .st-tabs{display:flex;gap:4px;padding:4px;background:var(--st-surface-2);border:1px solid var(--st-line);border-radius:var(--st-r-md)}
@@ -40,6 +43,11 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-progress[data-tone="info"] .st-progress__bar{background:var(--st-info)}
 .st-progress[data-tone="warn"] .st-progress__bar{background:var(--st-warn)}
 .st-progress[data-tone="danger"] .st-progress__bar{background:var(--st-danger)}
+/* a budget bar with a part the engine cannot use: used | free | blocked, in that order left to right */
+.st-progress--stacked{display:flex}
+.st-progress--stacked .st-progress__bar{border-radius:0}
+.st-progress__free{flex:1;min-width:0;background:transparent}
+.st-progress__block{height:100%;min-width:3px;border:0;padding:0;cursor:help;background:var(--st-danger);transition:width var(--st-dur) var(--st-ease)}
 /* gauge: see README for SVG markup (stroke-dasharray on a 270° arc) */
 .st-gauge{position:relative;width:120px;height:120px}
 .st-gauge__track{stroke:var(--st-surface-2)} .st-gauge__fill{stroke:var(--st-accent)}

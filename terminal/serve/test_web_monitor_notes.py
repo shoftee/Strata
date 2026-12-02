@@ -45,9 +45,11 @@ const spark = () => {};
 class GpuNote(unittest.TestCase):
     def cards(self, hw, st, eng=None):
         app = (WEB / "app.js").read_text(encoding="utf-8")
+        # `mem` is renderMonitor's memory payload (Service._memory's dict); the harness has none, so the VRAM card
+        # falls back to hw.gpu_mem_used - the tested cards' fallback path, and what an older server sends
         script = (STUBS + function_source(app, "setMetric") +
-                  f"function run(hw, st, eng, h) {{\n{gpu_cards_block(app)}\n}}\n"
-                  f"run({json.dumps(hw)}, {json.dumps(st)}, {json.dumps(eng or {})}, {{}});\n"
+                  f"function run(hw, st, eng, h, mem) {{\n{gpu_cards_block(app)}\n}}\n"
+                  f"run({json.dumps(hw)}, {json.dumps(st)}, {json.dumps(eng or {})}, {{}}, undefined);\n"
                   "console.log(JSON.stringify(Object.fromEntries(['temp', 'power', 'pcie', 'gpu'].map(k => "
                   "[k, [$('mv-' + k).innerHTML, $('ms-' + k).textContent, $('ms-' + k).title]]))));")
         return run_node(script)

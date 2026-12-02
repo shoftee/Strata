@@ -33,8 +33,9 @@
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-info"/></svg><span data-i18n="tab.about">About</span></button>
   </nav>
   <span class="st-header__spacer"></span>
-  <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
-    <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
+  <span class="st-pills" id="pills" role="status" aria-live="polite">
+    <span class="st-pill" data-state="idle"><span class="st-pill__dot"></span><span class="st-pill__text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
+  </span>
   <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark" data-i18n-title="theme.title" data-i18n-label="theme.label">
     <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
@@ -133,8 +134,11 @@
             <span class="st-badge st-badge--error" data-s="error">Error</span>
           </span>
         </div>
-        <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
-        <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+        <div id="state-single">
+          <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
+          <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+        </div>
+        <div class="state-slots" id="state-slots" hidden></div>
       </div>
 
       <div class="metrics" id="metrics">
@@ -144,6 +148,7 @@
       <div class="monitor-row">
         <div class="st-card ctx-card">
           <span class="card-title">Context fill</span>
+          <div id="ctx-single">
           <div class="ctx-gauge">
             <svg class="st-gauge" viewBox="0 0 120 120" aria-hidden="true">
               <circle class="st-gauge__track" cx="60" cy="60" r="50" fill="none" stroke-width="10" stroke-linecap="round"
@@ -164,11 +169,19 @@
             <li id="ctx-row-answer" title="Tokens of the answer written so far."><span class="ctx-key ctx-key--answer"></span><span>Answer</span><span class="muted" id="ctx-leg-answer">&ndash;</span></li>
             <li id="ctx-row-free" title="Room left in this model&rsquo;s context window."><span class="ctx-key ctx-key--free"></span><span>Free</span><span class="muted" id="ctx-leg-free">&ndash;</span></li>
           </ul>
+          </div>
+          <div class="ctx-slots" id="ctx-slots" hidden></div>
           <p class="small muted ctx-note" id="ctx-note" hidden>Waiting in the queue</p>
-          <div class="bar-row"><span>Experts in VRAM</span><span class="muted" id="slots-text">&ndash;</span></div>
-          <div class="st-progress"><div class="st-progress__bar" id="slots-bar" style="width:0%"></div></div>
-          <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
-          <div class="st-progress" id="ram-progress"><div class="st-progress__bar" id="ram-bar" style="width:0%"></div></div>
+          <div class="mem-group">
+            <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
+            <div class="mem-bar" id="ram-bar" role="img" aria-label="System RAM in use, split by what holds it"></div>
+            <div class="mem-legend" id="ram-legend"></div>
+          </div>
+          <div class="mem-group" id="vram-group">
+            <div class="bar-row"><span>VRAM</span><span class="muted" id="slots-text">&ndash;</span></div>
+            <div class="mem-bar" id="vram-bar" role="img" aria-label="Model memory on the graphics card, split by type"></div>
+            <div class="mem-legend" id="vram-legend"></div>
+          </div>
           <div class="bar-row"><span>GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
           <div class="st-progress" data-tone="warn"><div class="st-progress__bar" id="temp-bar" style="width:0%"></div></div>
         </div>
@@ -192,7 +205,7 @@
           <div><div class="bar-row"><span>Parked conversations</span><span class="muted" id="cc-slots-text">&ndash;</span></div>
             <div class="st-progress"><div class="st-progress__bar" id="cc-slots-bar" style="width:0%"></div></div></div>
           <div><div class="bar-row"><span>Their memory (RAM)</span><span class="muted" id="cc-mem-text">&ndash;</span></div>
-            <div class="st-progress"><div class="st-progress__bar" id="cc-mem-bar" style="width:0%"></div></div></div>
+            <div class="st-progress st-progress--stacked"><div class="st-progress__bar" id="cc-mem-bar" style="width:0%"></div><div class="st-progress__free" id="cc-mem-free"></div><button type="button" class="st-progress__block" id="cc-mem-block" style="width:0%" tabindex="0" hidden></button></div></div>
         </div>
         <dl class="facts" id="cc-facts"></dl>
         <p class="muted small cc-note" id="cc-note"></p>
@@ -340,6 +353,7 @@
 </aside>
 <div class="scrim" id="scrim" hidden></div>
 <div class="st-toasts" id="toasts" aria-live="polite"></div>
+<div class="st-tip" id="tip" role="tooltip" hidden></div>
 <script src="web/i18n.js"></script>
 <script src="web/preview.js"></script>
 <script src="web/math.js"></script>

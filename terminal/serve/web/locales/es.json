@@ -178,6 +178,7 @@
   "pending.takeBack": "Recuperar",
   "pill.connecting": "Conectando…",
   "pill.generating": "Escribiendo · {rate} tok/s",
+  "pill.generatingPlain": "Escribiendo",
   "pill.idle": "Inactivo",
   "pill.image": "Generando imagen…",
   "pill.keyNeeded": "Falta la clave de API",

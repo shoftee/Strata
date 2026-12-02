@@ -101,7 +101,11 @@ process.stdout.write(JSON.stringify([$('sr-power').textContent, $('sr-temp').tex
     def test_tooltips_are_english_title_text_and_no_catalog_keys(self):
         app = (WEB / "app.js").read_text(encoding="utf-8")
         css = (WEB / "app.css").read_text(encoding="utf-8")
-        self.assertNotIn("data-tip", app)
+        # The fork's memory breakdown runs its own floating [data-tip] tooltips; that mechanism is confined to the
+        # memory bars and per-slot rows, and the rest of the page - these cards included - keeps plain title= text.
+        start = app.index("Monitor: memory breakdown + per-slot views")
+        end = app.index("/* The machine's PCIe link")
+        self.assertNotIn("data-tip", app[:start] + app[end:])
         self.assertNotIn("#st-tip", css)
         self.assertNotIn('tr("monitor.', app)
         for text in ["Which model this server runs. Apps ask for it by this exact name.",

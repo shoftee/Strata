@@ -668,7 +668,7 @@ class ConvCacheLog:
         r"conversations?|dropped the live session, \d+ checkpoints?, \d+ parked conversations? and \d+ idle slots? "
         r"\(\d+ running slots? not kept after their reply\); reading this prompt from token 0)$")
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
-                       r"(?: evictions=(\d+))?")
+                       r"(?: evictions=(\d+))?(?: snapshot_bytes=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
@@ -677,6 +677,9 @@ class ConvCacheLog:
     REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
+    # every conversation-cache line the RAM guard decided carries its own reading (engine 0.1.46+):
+    # "ram_available_mib=6643 ram_floor_mib=1024 ram_source=cgroup" (-1 / none when it could not measure)
+    RAM = re.compile(r"ram_available_mib=(-?\d+) ram_floor_mib=(\d+) ram_source=([a-z_]+)")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
 
     def __init__(self):
@@ -686,7 +689,9 @@ class ConvCacheLog:
 
     def reset(self):
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None}
+                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
+                      "snapshot_bytes": None, "snapshot_tokens": None,
+                      "ram_available_bytes": None, "ram_floor_bytes": None, "ram_source": None, "ram_at": None}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -727,12 +732,24 @@ class ConvCacheLog:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
                 continue
+            m = self.RAM.search(line)                   # the guard's reading, on every line it decided with
+            if m:
+                avail, floor_mib = int(m.group(1)), int(m.group(2))
+                st = self.state
+                st["ram_at"] = now
+                # -1: the engine could not measure, and the floor belongs to a reading that never happened - so
+                # the whole figure stays unknown rather than half-known (the card then shows no blocked part)
+                st["ram_available_bytes"] = None if avail < 0 else avail * 1048576
+                st["ram_floor_bytes"] = None if avail < 0 else floor_mib * 1048576
+                st["ram_source"] = None if avail < 0 else m.group(3)
             m = self.EVENT.search(line)
             if m:
                 st = self.state
                 st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
                 if m.group(5) is not None:
                     st["evictions"] = int(m.group(5))
+                if m.group(6) is not None:
+                    st["snapshot_bytes"], st["snapshot_tokens"] = int(m.group(6)), int(m.group(2))
                 if m.group(1) != "skipped":
                     st["parks" if m.group(1) == "parked" else "restores"] += 1
                     st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
@@ -750,6 +767,54 @@ class ConvCacheLog:
                     self._refused("alloc")
                 else:
                     self._refused(next((r for k, r in self.REASONS if k in text), "estimate" if text else "other"))
+        return dict(self.state)
+
+
+class SlotCarveLog:
+    """The Monitor's batch-slot device carveouts, as the engine's log says them: every stage that carves batch slots
+    prints "--batch: N slot sessions on CUDAk (X.XX GiB each)" once at load, and with --batch-mtp each slot also has
+    a drafter ("--batch-mtp: N slot drafters on CUDAk (Y MiB of private K/V state and buffers each)"). Read on from
+    where it was last read, from the start of the engine's current run (ConvCacheLog's mechanics)."""
+    SESSION = re.compile(r"--batch: (\d+) slot sessions on CUDA(\d+) \(([0-9.]+) GiB each\);")
+    DRAFTER = re.compile(r"--batch-mtp: (\d+) slot drafters on CUDA(\d+) \((\d+) MiB of private K/V state")
+    READ_MAX = 1 << 22                                  # at most the last 4 MiB of new lines per read
+
+    def __init__(self):
+        self.key, self.pos = None, 0
+        self.reset()
+
+    def reset(self):
+        self.state = {"sessions": 0, "per_slot_bytes": 0, "drafter_bytes": 0}
+
+    def poll(self, path, start) -> dict:
+        if not path or start is None:
+            return dict(self.state)
+        if self.key != (path, start):                   # another start of the engine: the carves are fresh
+            self.key, self.pos = (path, start), start
+            self.reset()
+        try:
+            size = os.path.getsize(path)
+            if size < self.pos:
+                self.pos = 0
+            if size - self.pos > self.READ_MAX:
+                self.pos = size - self.READ_MAX
+            with open(path, "rb") as f:
+                f.seek(self.pos)
+                data = f.read(size - self.pos)
+        except OSError:
+            return dict(self.state)
+        end = data.rfind(b"\n") + 1                     # whole lines only: the rest is read next time
+        self.pos += end
+        for line in data[:end].decode("utf-8", "replace").splitlines():
+            m = self.SESSION.search(line)
+            if m:
+                self.state["sessions"] = int(m.group(1))
+                # a layer split prints one line per stage; a slot's session is the sum of its stages' carves
+                self.state["per_slot_bytes"] += round(float(m.group(3)) * (1 << 30))
+                continue
+            m = self.DRAFTER.search(line)
+            if m:
+                self.state["drafter_bytes"] = int(m.group(3)) * 1048576   # per slot, where the drafters live
         return dict(self.state)
 
 
@@ -1069,6 +1134,7 @@ class StrataEngine:
         # decoded (hidden thinking, a call's own spacing) is never sent back token for token (#6733)
         self.slot_prompt: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
+        self.slot_ctx = [0] * self.batch                # /metrics: each slot's own context, tokens and all
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
@@ -2385,11 +2451,12 @@ class StrataEngine:
                             else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
-                            "started": began, "first_token": None}
+                            "started": began, "first_token": None, "max_tokens": int(max_new)}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
+                    self.slot_ctx[slot] = len(prompt)   # the slot's own context, for the Monitor's KV figures
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
@@ -2473,6 +2540,7 @@ class StrataEngine:
                 adm_tok = len(out) > adm_from
                 live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
                             generated=len(out))
+                self.slot_ctx[slot] = live["prompt_tokens"] + len(out)
                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
                 going_solo = False
                 while True:
@@ -2494,6 +2562,7 @@ class StrataEngine:
                         t = int(line.split()[2])
                         out.append(t)
                         live["generated"] = len(out)
+                        self.slot_ctx[slot] = live["prompt_tokens"] + len(out)
                         if live["first_token"] is None:
                             live.update(state="decoding", first_token=first_at or time.time())
                         if cancel.is_set():
@@ -2757,11 +2826,13 @@ class StrataEngine:
         for b in range(self.batch):
             r = self.slot_live[b]
             if r is None:
-                view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
+                view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b]),
+                             "context_tokens": self.slot_ctx[b]})
                 continue
             ft = r.get("first_token")
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                         "max_tokens": r.get("max_tokens"),
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
@@ -4468,6 +4539,9 @@ class Service:
         # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
         self.effort_end = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
+        self.slot_carve_log = SlotCarveLog()            # the batch slots' device carveouts, from the engine's log
+        self.gpu_hist: collections.deque = collections.deque(maxlen=60)   # the VRAM tile's sparkline
+        self.gpu_lock = threading.Lock()
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
@@ -5597,6 +5671,80 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
+    def _gpu_history(self) -> list:
+        with self.gpu_lock:
+            return list(self.gpu_hist)
+
+    def _memory(self, hw: dict, parked: dict) -> dict:
+        """GET /metrics' "memory": the Monitor's RAM / VRAM breakdown. Figures are measured (process RSS through
+        psutil) or reported by the engine (arena, expert cache, conversation cache). A slot's KV bytes come from the
+        engine's per-token size (`kv_bytes`); the segment is left off when the engine reports no such figure."""
+        eng = getattr(self.engine, "info", {}) or {}
+        mib = lambda n: (n or 0) * 1048576
+        arena, expert_cache, vram_free = mib(eng.get("arena_mib")), mib(eng.get("expert_cache_mib")), mib(eng.get("vram_free_mib"))
+
+        def rss(pid):
+            if pid is None:
+                return None
+            try:
+                import psutil
+                return int(psutil.Process(pid).memory_info().rss)
+            except Exception:  # noqa: BLE001 - psutil missing, the process gone, no permission: no reading
+                return None
+
+        engine_rss = rss(getattr(getattr(self.engine, "proc", None), "pid", None))
+        vision_pid = getattr(getattr(self.vision, "proc", None), "pid", None) if self.vision is not None else None
+        vision_rss = rss(vision_pid)
+        # per process, so the engine and the encoder are counted apart; the bar's total is their sum
+        from serve.telemetry import drm_memory_bytes
+        with self.gpu_lock:
+            engine_gpu = drm_memory_bytes(getattr(getattr(self.engine, "proc", None), "pid", None))
+            vision_gpu = drm_memory_bytes(vision_pid)
+        kv_bpt = eng.get("kv_bytes_per_token") or 0
+        # KV streaming (`--kv-resident`): every session - the main one and each batch slot - pins a full-context
+        # K/V copy in RAM at load (session_init -> qsa_state_init). The reservation never shrinks or returns until
+        # the engine exits, so the Monitor delineates it instead of leaving it inside the engine's other RSS. The
+        # session's own size comes from the engine's per-token figure; "batch_slots" is what the engine actually
+        # carved (it may run fewer than asked).
+        kv_ctx = eng.get("context") or getattr(self.engine, "max_context", 0) or 0
+        kv_streaming = (eng.get("kv_resident") or 0) > 0 and kv_bpt > 0 and kv_ctx > 0
+        kv_session = int(kv_bpt) * int(kv_ctx) if kv_streaming else 0
+        kv_slots_reserved = kv_session * int(eng.get("batch_slots") or 0)
+        # the slots' device side: each session's carve (the engine logs it at load, "%d slot sessions ... %f GiB
+        # each") plus, with --batch-mtp, its drafter's private state; hidden where the engine said nothing (older
+        # engines, or a replica front that has no log), as with any figure it cannot back
+        carve = self.slot_carve_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        sessions = int(carve.get("sessions") or 0)
+        per_slot = int(carve.get("per_slot_bytes") or 0) + int(carve.get("drafter_bytes") or 0)
+        slot_carve = per_slot * sessions
+        slots = []
+        for s in (self.engine.slots_view() if hasattr(self.engine, "slots_view") else []):
+            tokens = (s.get("context_tokens") or s.get("held_tokens") or 0) if s["state"] == "idle" \
+                else (s.get("prompt_tokens") or 0) + (s.get("generated") or 0)
+            slots.append({"slot": s["slot"], "state": s["state"], "tokens": tokens,
+                          "kv_bytes": kv_bpt * tokens if kv_bpt else None})
+        gpu_total = hw.get("gpu_mem_total")
+        gpu_used = sum(p.get("total", 0) for p in (engine_gpu, vision_gpu)) or None
+        # a minute of the same figure for the tile's sparkline
+        if gpu_used is not None:
+            with self.gpu_lock:
+                self.gpu_hist.append(gpu_used)
+        return {"ram_total": hw.get("ram_total"), "ram_used": hw.get("ram_used"),
+                "arena_bytes": arena or None, "expert_cache_bytes": expert_cache or None,
+                "vram_free_bytes": vram_free or None, "gpu_mem_total": gpu_total,
+                # gpu_mem_used_hw: the driver's whole-card reading, which is all a discrete card has
+                "gpu_mem_used": gpu_used, "gpu_mem_used_hw": hw.get("gpu_mem_used"),
+                "gpu_used_hist": self._gpu_history(),
+                "gpu_bytes": {"engine": engine_gpu or None, "vision": vision_gpu or None},
+                "unified": bool(eng.get("unified")),
+                "conv_bytes": int(parked.get("bytes") or 0) or None, "conv_parked": parked.get("parked"),
+                "conv_budget_bytes": mib(eng.get("conversation_cache_mib")) or None,
+                "engine_rss": engine_rss, "vision_bytes": vision_rss, "server_bytes": rss(os.getpid()),
+                "kv_session_bytes": kv_session or None, "kv_slot_reserve_bytes": kv_slots_reserved or None,
+                "slot_carve_bytes": slot_carve or None,
+                "slot_carve_per_slot": per_slot or None,
+                "slots": slots}
+
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -5643,6 +5791,11 @@ class Service:
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
             if running and state == "idle":
                 live["state"] = "generating"
+        else:                                           # 5d45aee9f: always report slots; a non-batch engine is one slot
+            live["slots"] = [{"slot": 0, "state": live["state"], "phase": live["phase"],
+                              "prompt_tokens": live["prompt_tokens"], "prompt_read": live["prompt_read"],
+                              "max_tokens": live["max_tokens"], "generated": live["generated"],
+                              "elapsed_s": live["elapsed_s"], "tok_s": live["tok_s"]}]
         if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
             live["replicas"] = self.engine.replica_view()
         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
@@ -5659,6 +5812,7 @@ class Service:
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+                "memory": self._memory(tel["now"], parked),
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
 

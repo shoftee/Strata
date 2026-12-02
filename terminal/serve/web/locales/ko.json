@@ -178,6 +178,7 @@
   "pending.takeBack": "되돌리기",
   "pill.connecting": "연결 중…",
   "pill.generating": "작성 중 · {rate} tok/s",
+  "pill.generatingPlain": "작성 중",
   "pill.idle": "유휴 상태",
   "pill.image": "이미지 생성 중…",
   "pill.keyNeeded": "API 키 필요",

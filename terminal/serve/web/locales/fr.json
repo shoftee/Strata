@@ -190,6 +190,7 @@
   "pending.takeBack": "Reprendre",
   "pill.connecting": "Connexion…",
   "pill.generating": "Génération · {rate} tok/s",
+  "pill.generatingPlain": "Génération",
   "pill.idle": "Inactif",
   "pill.image": "Génération de l’image…",
   "pill.keyNeeded": "Clé API requise",

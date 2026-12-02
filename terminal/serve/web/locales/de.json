@@ -178,6 +178,7 @@
   "pending.takeBack": "Zurücknehmen",
   "pill.connecting": "Verbinde…",
   "pill.generating": "Schreibt · {rate} Tok/s",
+  "pill.generatingPlain": "Schreibt",
   "pill.idle": "Leerlauf",
   "pill.image": "Erzeugt ein Bild…",
   "pill.keyNeeded": "API-Schlüssel nötig",

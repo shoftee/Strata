@@ -49,6 +49,10 @@
 
   --st-code-bg:#1b1f23;  --st-code-ink:#e6e9ec;  /* code blocks stay dark in both themes (derived) */
 
+  /* one hue per memory type, distinct in both themes; the Monitor's memory bars map a segment's kind to these */
+  --st-mem-experts:#10b981; --st-mem-gpu:#8b5cf6; --st-mem-engine:#ef4444; --st-mem-conv:#3b82f6;
+  --st-mem-slotres:#06b6d4; --st-mem-vision:#f59e0b; --st-mem-server:#ec4899; --st-mem-system:#94a3b8;
+
   --st-sh-card:0 18px 7px rgba(0,0,0,.01),0 10px 6px rgba(0,0,0,.02),0 4px 4px rgba(0,0,0,.03),0 1px 2px rgba(0,0,0,.04);
   --st-sh-bar:0 54px 21px rgba(0,0,0,.01),0 30px 18px rgba(0,0,0,.03),0 13px 13px rgba(0,0,0,.05),0 3px 7px rgba(0,0,0,.06);
   --st-sh-pop:0 10px 40px rgba(15,23,42,.08),0 1px 3px rgba(15,23,42,.06);
@@ -79,6 +83,9 @@
   --st-danger:#ff5a6e;   --st-danger-tint:rgba(255,90,110,.12);--st-danger-text:#ff8a98;
 
   --st-code-bg:#0a0c0e;  --st-code-ink:#e6e9ec;
+
+  --st-mem-experts:#34d399; --st-mem-gpu:#a78bfa; --st-mem-engine:#f87171; --st-mem-conv:#60a5fa;
+  --st-mem-slotres:#22d3ee; --st-mem-vision:#fbbf24; --st-mem-server:#f472b6; --st-mem-system:#64748b;
 
   --st-sh-card:0 1px 2px rgba(0,0,0,.4);
   --st-sh-bar:0 12px 32px rgba(0,0,0,.45),0 2px 6px rgba(0,0,0,.35);
