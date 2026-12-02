@@ -157,6 +157,8 @@ inline bool conversation_mem_eviction_can_admit(std::optional<uint64_t> availabl
     // overflow here would turn "cannot fit, keep them" into "might fit, evict them".
     const uint64_t room = releasable >= UINT64_MAX - *available ? UINT64_MAX : *available + releasable;
     return conversation_memory_admit(room, allocation, floor);
+}
+
 /// #5697: the physical-RAM gate's eviction loop (generate.cpp, park_source).  `admit()` samples the memory reading and
 /// says whether the park fits; `available()` is the reading admit() took last (nullopt: unknown); `evict()` drops the
 /// oldest parked conversation that may go and returns its bytes (0: none could go).  Evicts until the park fits, at most
