@@ -438,7 +438,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx(&status)) return false;
     m.available = (uint64_t) status.ullAvailPhys;
-union:    m.mem_available = m.available;
+    m.mem_available = m.available;
     // #5742: with the room the page files may still grow by (the DeepSeek engine's rule, ds4_os.hpp); the clamp of a RAM
     // budget and the arena read this
     m.commit = strata::platform::commit_available((uint64_t) status.ullAvailPageFile,
@@ -458,7 +458,7 @@ union:    m.mem_available = m.available;
             value <= std::numeric_limits<uint64_t>::max() / 1024) bytes = value * 1024;
         else if (key == "MemTotal:" && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) mem_total = value * 1024;
     }
-union:    if (bytes == 0) { m.why = "MemAvailable is not in /proc/meminfo"; return false; }
+    if (bytes == 0) { m.why = "MemAvailable is not in /proc/meminfo"; return false; }
     m.mem_available = bytes;   // the physical figure, before the ARC credit and the cgroup clamp below: for allocations memcg does not charge
     // #5519: the ZFS ARC's share above its floor, which MemAvailable leaves out (the cgroup room below still bounds a container)
     if (const uint64_t arc = strata::core::zfs_arc_reclaimable_bytes(zfs_arcstats); arc > 0)

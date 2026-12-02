@@ -99,3 +99,11 @@ node_modules/
 *.dmg
 /terminal/release/artifacts/
 /release/artifacts/
+# deployed engine artifacts live beside the engine source since the 0.2.16 move; they are build outputs, not history
+/engine/strata
+/engine/strata-vision
+/engine/unbiased-strata
+/engine/.previous/
+/engine/BUILD.json
+# the fork-era vendored llama.cpp checkout, left on disk by the layout move
+/third_party/

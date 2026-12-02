@@ -683,7 +683,7 @@ void test_host_memory() {
     };
     // no cgroup line at all: MemAvailable alone (before #633: "cannot determine")
     require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "no cgroup: MemAvailable alone");
-union:    require(m.mem_available == 100 * GiB, "mem_available is the physical figure with no cgroup");
+    require(m.mem_available == 100 * GiB, "mem_available is the physical figure with no cgroup");
     // #5519: a ZFS host: the ARC above its floor (20 GiB of 24, floor 4) is available too; then gone again for the cases below
     put("arcstats", "name type data\nc_min 4 " + std::to_string(4 * GiB) + "\nsize 4 " + std::to_string(24 * GiB) + "\n");
     require(probe("") && m.available == 120 * GiB, "ZFS: MemAvailable + the ARC above its floor");
@@ -694,7 +694,7 @@ union:    require(m.mem_available == 100 * GiB, "mem_available is the physical f
     put("fs/box/memory.current", std::to_string(16 * GiB) + "\n");
     put("fs/box/memory.stat", "inactive_file " + std::to_string(4 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
     require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB, "v2 limit");
-union:    // the two budgets differ on purpose: `available` is what HOST allocations may use, `mem_available` is what a GPU
+    // the two budgets differ on purpose: `available` is what HOST allocations may use, `mem_available` is what a GPU
     // allocation (which memcg does not charge) may use - the cgroup cap must not shrink it
     require(m.mem_available == 100 * GiB, "mem_available stayed physical under the cgroup cap");
     // 149: the active page cache counts too: 12 GiB of cache (8 active, 4 inactive), 4 GiB anonymous
