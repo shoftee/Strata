@@ -16,16 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (  # noqa: E402
-    ByteTokenizer,
-    MockEngine,
-    Service,
-    StrataEngine,
-    asks_greedy,
-    model_card_sampling,
-    request_asks_sampling,
-    serve,
-)
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, model_card_sampling, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,7 +49,6 @@ class ModelCardSampling(unittest.TestCase):
 
     def tearDown(self):
         self.svc.model_arch = None
-        self.svc.has_mtp = False
 
     def keys(self, **body):
         body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, **body}
@@ -73,8 +63,6 @@ class ModelCardSampling(unittest.TestCase):
         self.assertEqual(model_card_sampling("qwen4exp", False),
                          {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
         self.assertEqual(model_card_sampling("qwen35moe", True)["presence_penalty"], 1.5)
-        self.assertEqual(model_card_sampling("hy4flash", True), {"temperature": 0.9, "top_p": 1.0})
-        self.assertEqual(model_card_sampling("hy4flash", False), {"temperature": 0.9, "top_p": 1.0})
         self.assertEqual(model_card_sampling(None, True), {})
         self.assertEqual(model_card_sampling("unknown", False), {})
 
@@ -111,91 +99,9 @@ class ModelCardSampling(unittest.TestCase):
         self.svc.shared = {}
         self.assertNotIn("temperature", self.keys())     # a config that asks for greedy gets it
 
-    def test_greedy_gets_no_card_penalty(self):
-        # temperature 0 asked for stays greedy: no card presence_penalty (it made the engine sample and kept Qwen3.6's
-        # MTP drafts off on every temperature-0 request); a penalty the request or config asks for still applies
-        k = self.keys(temperature=0, reasoning_effort="none")            # Flash-Next, not thinking: the card has 1.5
-        self.assertNotIn("temperature", k)
-        self.assertNotIn("penalty_present", k)
-        self.svc.model_arch = "qwen35moe"                                # Qwen3.6: 1.5 in both thinking states
-        self.assertNotIn("penalty_present", self.keys(temperature=0))
-        self.assertNotIn("penalty_present", self.keys(temperature=0, reasoning_effort="none"))
-        self.assertIn("penalty_present=1.2", self.keys(temperature=0, presence_penalty=1.2))
-        self.assertIn("penalty_present=1.5", self.keys(temperature=0.3))   # not greedy: the card as before
-        self.svc.sampling_defaults = {"temperature": 0}                 # a config that asks for greedy
-        self.assertNotIn("penalty_present", self.keys())
-        self.assertIn("penalty_present=1.5", self.keys(temperature=0.7))  # ... unless the request asks for more
-        self.svc.sampling_defaults = {}
-        self.svc.shared = {"temperature": 0}                             # the shared Chat settings
-        self.assertNotIn("penalty_present", self.keys())
-
-    def test_asks_greedy(self):
-        self.assertTrue(asks_greedy({"temperature": 0}))
-        self.assertTrue(asks_greedy({}, {"temperature": 0.0}))
-        self.assertFalse(asks_greedy({"temperature": 0.5}, {"temperature": 0}))   # the first that says one wins
-        self.assertFalse(asks_greedy({"temperature": None}, {}))
-        self.assertFalse(asks_greedy())
-        self.assertEqual(model_card_sampling("qwen35moe", True, greedy=True), {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
-
     def test_no_family_no_defaults(self):
         self.svc.model_arch = None
         self.assertEqual(self.keys(), "")
-
-    def test_mtp_defaults_to_greedy_when_no_sampling_specified(self):
-        # Issue #3354: when MTP drafting is enabled and the request specifies no sampling parameters,
-        # the request stays greedy so MTP drafts are not silently blocked by model-card defaults.
-        self.svc.model_arch = "qwen35moe"
-        self.svc.has_mtp = True
-        k = self.keys()
-        self.assertNotIn("temperature", k)
-        self.assertNotIn("penalty_present", k)
-        self.assertEqual(k, "")
-
-    def test_mtp_explicit_sampling_respected(self):
-        self.svc.model_arch = "qwen35moe"
-        self.svc.has_mtp = True
-        k = self.keys(temperature=0.8, top_p=0.9)
-        self.assertIn("temperature=0.8", k)
-        self.assertIn("top_p=0.9", k)
-
-    def test_mtp_explicit_zero_stays_greedy(self):
-        self.svc.model_arch = "qwen35moe"
-        self.svc.has_mtp = True
-        k = self.keys(temperature=0)
-        self.assertNotIn("temperature", k)
-        self.assertNotIn("penalty_present", k)
-
-    def test_flash_next_keeps_the_card_with_mtp(self):
-        # #7070: Flash-Next (Qwen3.8, Gyro) verifies the drafts of sampled requests, so a request that names no sampling keeps the card's
-        # thinking sampling on an MTP / DFlash2 setup (0.2.20 and 0.2.21 sent it greedy).  Only Qwen3.6 (the #3354 case) stays greedy.
-        self.svc.model_arch = "qwen4exp"
-        self.svc.has_mtp = True
-        k = self.keys(reasoning_effort="medium")
-        for want in ("temperature=1.0", "top_p=0.95", "top_k=20"):
-            self.assertIn(want, k)
-        self.assertNotIn("penalty_present", k)
-        self.assertIn("penalty_present=1.5", self.keys(reasoning_effort="none"))     # the instruct card, as before
-        self.svc.has_mtp = False
-        self.assertIn("temperature=1.0", self.keys(reasoning_effort="medium"))
-
-    def test_mtp_greedy_default_table(self):
-        from serve.server_parts.http_api import GREEDY_FOR_DRAFTS, mtp_greedy_default
-        self.assertEqual(GREEDY_FOR_DRAFTS, frozenset({"qwen35moe"}))
-        self.assertTrue(mtp_greedy_default("qwen35moe", True, {}, {}, {}))
-        self.assertFalse(mtp_greedy_default("qwen35moe", False, {}, {}, {}))
-        self.assertFalse(mtp_greedy_default("qwen35moe", True, {"temperature": 0.6}, {}, {}))
-        self.assertFalse(mtp_greedy_default("qwen35moe", True, {}, {}, {"top_k": 20}))
-        for arch in ("qwen4exp", "hy4flash", "deepseek41", None):
-            self.assertFalse(mtp_greedy_default(arch, True, {}, {}, {}), arch)
-
-    def test_request_asks_sampling(self):
-        self.assertFalse(request_asks_sampling())
-        self.assertFalse(request_asks_sampling({}))
-        self.assertFalse(request_asks_sampling({"max_tokens": 100}))
-        self.assertTrue(request_asks_sampling({"temperature": 0}))
-        self.assertTrue(request_asks_sampling({"temperature": 0.7}))
-        self.assertTrue(request_asks_sampling({"presence_penalty": 1.5}))
-        self.assertTrue(request_asks_sampling({}, {"top_k": 20}))
 
 
 if __name__ == "__main__":

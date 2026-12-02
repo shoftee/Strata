@@ -17,16 +17,8 @@ error, a crash, a timeout - becomes a result that starts with "error:", so the m
 breaking.
 """
 from __future__ import annotations
-import sys
-if sys.platform == "win32":
-    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
-    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
-    sys.modules["_wmi"] = None
 
 import collections
-import base64
-import hashlib
-from pathlib import Path
 import json
 import os
 import re
@@ -42,16 +34,7 @@ import urllib.request
 from serve import lifeline
 
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
-# image_results: None = not set in the config, which means on when the loaded model has a picture reader (#2343, the owner's rule
-# that every picture-capable model reads pictures by default); true / false in the config decide it (resolve_image_results)
-DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0, "image_results": None}
-
-
-def resolve_image_results(settings: dict, has_picture_reader: bool) -> bool:
-    """Whether MCP tool images reach the model: the config's mcp.image_results when it says true or false, else on exactly
-    when the loaded model has a picture reader (#2343)."""
-    value = settings.get("image_results")
-    return value if isinstance(value, bool) else bool(has_picture_reader)
+DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
 
 
 class McpError(RuntimeError):
@@ -73,34 +56,6 @@ class _Slot:
         self.done = threading.Event()
         self.msg = None
         self.error = None
-
-
-class McpSessionGone(McpError):
-    """An HTTP server no longer knows our session (it was restarted) and refused the request: nothing ran, so a new
-    session may send it again."""
-
-
-_SESSION_WORD = re.compile(r"\bsession", re.I)
-_GONE_WORD = re.compile(r"unknown|invalid|expired|not found|no valid|missing|terminated|reinitiali[sz]e", re.I)
-
-
-def _session_gone_error(err: dict) -> bool:
-    """A JSON-RPC error that says the session is unknown: "Unknown session id '...'; client should reinitialize"
-    (-32600), "Session not found" (-32001), "Bad Request: No valid session ID provided" (-32000 / -32600)."""
-    msg = str(err.get("message") or "")
-    return err.get("code") in (-32600, -32001, -32000) and bool(_SESSION_WORD.search(msg) and _GONE_WORD.search(msg))
-
-
-def _session_gone_text(body: str) -> bool:
-    """The same for the body of an HTTP 400 (a JSON-RPC error object, or one in a list)."""
-    try:
-        parsed = json.loads(body)
-    except ValueError:
-        return False
-    for m in parsed if isinstance(parsed, list) else [parsed]:
-        if isinstance(m, dict) and isinstance(m.get("error"), dict) and _session_gone_error(m["error"]):
-            return True
-    return False
 
 
 def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str):
@@ -342,23 +297,16 @@ class HttpTransport:
                             found = m
                 if found is None:
                     raise McpError("the server's answer did not contain a response")
-                err = found.get("error")
-                if self.session and isinstance(err, dict) and _session_gone_error(err):
-                    # some servers answer a session they no longer know with a JSON-RPC error in a 200 (#6014)
-                    self.broken = McpSessionGone("the server ended the session")
-                    raise McpSessionGone(f"{err.get('message')} (code {err.get('code')})")
                 slot.msg = found
         except urllib.error.HTTPError as e:
-            body = ""
+            detail = ""
             try:
-                body = e.read(65536).decode("utf-8", "replace")
+                detail = e.read().decode("utf-8", "replace")[:300]
             except OSError:
                 pass
-            detail = body[:300]
-            gone = bool(self.session) and (e.code == 404 or (e.code == 400 and _session_gone_text(body)))
-            if gone:                                     # the session expired: a restart starts a new one
-                self.broken = McpSessionGone("the server ended the session")
-            err = (McpSessionGone if gone else McpError)(f"HTTP {e.code} {e.reason}{': ' + detail if detail else ''}")
+            if e.code == 404 and self.session:           # the session expired: a restart starts a new one
+                self.broken = McpError("the server ended the session")
+            err = McpError(f"HTTP {e.code} {e.reason}{': ' + detail if detail else ''}")
             if slot is None:
                 raise err from None
             slot.error = err
@@ -487,32 +435,22 @@ class McpServer:
             return False
 
     def call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
-        for attempt in (1, 2):
-            with self.lock:
-                if self.transport is None or not self.transport.alive():
-                    # it stopped since its last call (a crash, an expired session): start it again; one that failed
-                    # to start is tried again at most every 10 s, so a broken command does not run on every call.
-                    # Callers that saw the same expired session wait here for one new session, not one each.
-                    if self.status == "failed" and time.monotonic() - self.last_start < 10:
-                        raise McpError(f"the server is not running ({self.error or 'it stopped'})")
-                    print(f"[strata] MCP server {self.name!r} had stopped; starting it again", flush=True)
-                    if not self._start():
-                        raise McpError(f"the server could not be started again: {self.error}")
-                t = self.transport
-            try:
-                return t.request("tools/call", {"name": tool, "arguments": arguments}, timeout, cancel)
-            except McpSessionGone as e:
-                # the server was restarted and refused the call without running it (#6014): a new session sends it
-                # once more; a server that forgets the new session as well gets no third try
-                with self.lock:
-                    if self.transport is t:
-                        self.status, self.error = "stopped", str(e)
-                if attempt == 2:
-                    raise
-            except McpError as e:
-                if not t.alive():
-                    self.status, self.error = "stopped", str(e)
-                raise
+        with self.lock:
+            if self.transport is None or not self.transport.alive():
+                # it stopped since its last call (a crash, an expired session): start it again; one that failed to
+                # start is tried again at most every 10 s, so a broken command does not run on every call
+                if self.status == "failed" and time.monotonic() - self.last_start < 10:
+                    raise McpError(f"the server is not running ({self.error or 'it stopped'})")
+                print(f"[strata] MCP server {self.name!r} had stopped; starting it again", flush=True)
+                if not self._start():
+                    raise McpError(f"the server could not be started again: {self.error}")
+            t = self.transport
+        try:
+            return t.request("tools/call", {"name": tool, "arguments": arguments}, timeout, cancel)
+        except McpError as e:
+            if not t.alive():
+                self.status, self.error = "stopped", str(e)
+            raise
 
     def close(self):
         with self.lock:
@@ -548,42 +486,6 @@ def result_text(result: dict) -> str:
     return "\n".join(parts)
 
 
-def cache_images(result, directory):
-    """Keep raster tool outputs outside chat history; never expose arbitrary tool paths."""
-    images = []
-    directory = Path(directory)
-    types = {"image/png": ("png", b"\x89PNG\r\n\x1a\n"), "image/jpeg": ("jpg", b"\xff\xd8\xff"),
-             "image/webp": ("webp", b"RIFF")}
-    for block in result.get("content") or []:
-        if not isinstance(block, dict):
-            continue
-        mime = block.get("mimeType")
-        if block.get("type") != "image" or mime not in types or len(images) >= 4:
-            continue
-        encoded = block.get("data")
-        if not isinstance(encoded, str) or len(encoded) > 24_000_000:
-            continue
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (ValueError, TypeError):
-            continue
-        ext, magic = types[mime]
-        if not data.startswith(magic) or (ext == "webp" and data[8:12] != b"WEBP"):
-            continue
-        directory.mkdir(parents=True, exist_ok=True)
-        name = hashlib.sha256(data).hexdigest() + "." + ext
-        target = directory / name
-        if not target.exists():
-            temporary = directory / (name + "." + os.urandom(8).hex() + ".tmp")
-            try:
-                temporary.write_bytes(data)
-                os.replace(temporary, target)
-            finally:
-                temporary.unlink(missing_ok=True)
-        images.append({"url": "tool-media/" + name, "mimeType": mime, "name": "tool-image." + ext})
-    return images
-
-
 def _clean(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(name)) or "x"
 
@@ -592,7 +494,6 @@ class McpHub:
     """Every configured server, and the merged, namespaced tool list the model sees."""
 
     def __init__(self, servers: dict[str, dict], settings: dict | None = None):
-        self.media_dir = None
         self.settings = {**DEFAULTS, **(settings or {})}
         self.servers = {name: McpServer(name, cfg, self.settings) for name, cfg in servers.items()}
         self.threads: list[threading.Thread] = []
@@ -659,14 +560,6 @@ class McpHub:
                 res = server.call(tool, arguments if isinstance(arguments, dict) else {},
                                   float(self.settings["timeout_s"]), cancel)
                 text, ok = result_text(res), not res.get("isError")
-                if ok and self.settings["image_results"] and self.media_dir is not None:
-                    try:
-                        images = cache_images(res, self.media_dir)
-                    except OSError as e:
-                        print(f"[strata] MCP image cache unavailable: {e}", file=sys.stderr, flush=True)
-                    else:
-                        if images:
-                            out["images"] = images
                 if not ok:
                     text = "error: " + (text or "the tool reported an error")
             except McpCancelled:
@@ -678,10 +571,6 @@ class McpHub:
         if cap > 0 and full > cap:
             text = text[:cap] + (f"\n\n[... truncated: the tool returned {full:,} characters; only the first "
                                  f"{cap:,} are shown]")
-        if ok and out.get("images"):
-            out["model_content"] = [{"type": "text", "text": text.replace(": not shown to the model]", ": image attached]")}] + [
-                {"type": "image", "source": str(Path(self.media_dir) / im["url"].split("/")[-1])}
-                for im in out["images"]]
         out.update(ok=ok, text=text, chars=full, truncated=cap > 0 and full > cap,
                    ms=int((time.monotonic() - t0) * 1000))
         return out
@@ -738,15 +627,11 @@ def servers_from(block, where: str) -> dict[str, dict]:
 
 
 def settings_from(cfg: dict) -> dict:
-    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, image_results."""
+    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s."""
     out = {}
     for key, value in (cfg.get("mcp") or {}).items():
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "image_results":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a boolean")
-            out[key] = value
-        elif key in ("timeout_s", "start_timeout_s"):
+        if key in ("timeout_s", "start_timeout_s"):
             if not number or value <= 0:
                 raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a number of seconds > 0")
             out[key] = float(value)

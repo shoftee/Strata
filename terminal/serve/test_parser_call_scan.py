@@ -9,7 +9,7 @@ from serve import frontend
 
 class ReferenceParser(frontend.OutputParser):
     def _wrapped_call_end(self):
-        return frontend.call_end(self.buf, self._final)
+        return frontend.call_end(self.buf)
 
 
 def events_without_ids(events):
@@ -53,10 +53,7 @@ class CallScanTests(unittest.TestCase):
                 self.assertEqual(walk.call_count, before)
                 for char in "</parameter></function></tool_call>":
                     parser.feed(char)
-                # A closer may need one extra final-state probe to distinguish #4701 lookahead from a literal tag.
-                self.assertGreaterEqual(walk.call_count - before, 1)
-                self.assertLessEqual(walk.call_count - before, 2)
-                parser.finish()                    # #4701: a closed call waits for what might follow it; the end of the turn settles it
+                self.assertEqual(walk.call_count, before + 1)
                 self.assertEqual(parser._call_end_checked, 0)
 
 

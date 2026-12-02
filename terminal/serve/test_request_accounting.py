@@ -9,7 +9,7 @@ import urllib.request
 from pathlib import Path
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, EngineDied, Service, add_carry, carry_leg, request_stats, request_timings, serve
+from serve.server import ByteTokenizer, EngineDied, Service, add_carry, carry_leg, request_timings, serve
 from serve.test_server import ThinkingEngine
 
 
@@ -81,32 +81,6 @@ class RequestAccounting(unittest.TestCase):
         if stream:
             return [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
         return json.loads(raw)
-
-    def test_hy4_flash_raw_text_preserves_prompt_and_counts_decode_steps(self):
-        self.svc.model_arch = "hy4-flash"
-        self.engine.info = {"hy4_flash_raw_completion": 1}
-        self.engine.model_path = "fixture.gguf"
-        prompt = "  example\n"
-
-        def generate(ids, count, sampling, cancel):
-            self.assertEqual(ids, self.svc.tok.encode(prompt))
-            self.assertEqual(sampling["_hy4_flash_raw"], (False, True))
-            for _ in range(count):
-                yield self.svc.tok.encode("x")[0]
-            self.engine.last = dict(prompt_tokens=len(ids), generated=count, reused=0, finish="length",
-                                    prompt_ms=50, decode_ms=100, drafts_offered=3, drafts_accepted=2)
-
-        self.engine.generate = generate
-        for count in (1, 4, 4):
-            code, raw = self.request("/completion", dict(prompt=prompt, n_predict=count, cache_prompt=False,
-                                                         ignore_eos=True, temperature=0, seed=42))
-            self.assertEqual(code, 200, raw)
-            result = json.loads(raw)
-            self.assertEqual(result["content"], "x" * count)
-            timings = result["timings"]
-            self.assertEqual((timings["cache_n"], timings["prompt_n"], timings["predicted_n"]), (0, len(prompt), count))
-            self.assertEqual(timings["predicted_per_second"], 10 * (count - 1))
-            self.assertEqual(timings["draft_n_accepted"], 2)
 
     def assert_original_input(self, usage):
         original = len(self.engine.prompts[0])
@@ -229,33 +203,6 @@ class SlotLegAccounting(unittest.TestCase):
         total = add_carry(carry, {"generated": 5, "decode_ms": 50.0, "prompt_ms": 1.0})
         self.assertEqual((total["generated"], total["decode_ms"], total["prompt_ms"]), (35, 450.0, 50.0))
         self.assertNotIn("prompt_read", total)
-
-    def test_missing_slot_time_stays_unknown_after_solo_carry(self):
-        carry = {}
-        carry_leg(carry, {"generated": 10, "decode_ms": None, "prompt_ms": 50.0})
-        total = add_carry(carry, {"generated": 5, "decode_ms": 100.0, "prompt_ms": 1.0})
-        self.assertEqual(total["generated"], 15)
-        self.assertIsNone(total["decode_ms"])
-
-    def test_missing_final_figures_stay_unknown_after_carry_and_segments(self):
-        carry = {}
-        carry_leg(carry, {"generated": 10, "decode_ms": 20.0, "prompt_ms": 50.0})
-        total = add_carry(carry, {"generated": None, "decode_ms": None, "prompt_ms": 1.0})
-        combined = request_stats([{"generated": 5, "decode_ms": 100.0, "prompt_ms": 10.0}, total])
-        self.assertIsNone(combined["generated"])
-        self.assertIsNone(combined["decode_ms"])
-
-    def test_unknown_decode_time_is_not_reported_as_zero(self):
-        timings = request_timings(100, 10, {"generated": 10, "decode_ms": None, "prompt_ms": 50.0})
-        self.assertIsNone(timings["predicted_ms"])
-        self.assertIsNone(timings["predicted_per_token_ms"])
-        self.assertIsNone(timings["predicted_per_second"])
-
-    def test_explicit_zero_native_count_is_not_replaced_by_api_output_count(self):
-        timings = request_timings(100, 5, {"generated": 0, "decode_ms": 0.0, "prompt_ms": 50.0})
-        self.assertEqual((timings["predicted_n"], timings["predicted_ms"]), (5, 0.0))
-        self.assertIsNone(timings["predicted_per_token_ms"])
-        self.assertIsNone(timings["predicted_per_second"])
 
     def test_prompt_n_is_what_was_read(self):
         # the slot already held the whole prompt: 1 token read, the conversation cache off (reused 0)
