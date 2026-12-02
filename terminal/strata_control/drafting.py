@@ -71,6 +71,33 @@ def card_class(archs: Any) -> str:
     return "other"
 
 
+# This fork keeps the old per-card suggestion table beside the new Auto machinery: serve/server.py (still the
+# fork's monolith until the Monitor server is re-ported onto the split) reads drafting.suggest() to decide
+# whether an unset "drafting" needs applying at all.  Every measured row here picks the MTP, as the fork's
+# engine has done since before the split.
+
+@dataclass(frozen=True)
+class Suggestion:
+    drafter: str                 # "mtp" | "dflash2"
+    faster_everywhere: bool      # DFlash2 measured faster than the MTP on every tested prompt of this class
+    evidence: str                # one line: what was measured
+
+
+SUGGESTED: dict[str, Suggestion] = {
+    "strix_halo": Suggestion("mtp", False, "gfx1151: faster on chat, code and json; slower on tool_call (-6%)"),
+    "blackwell": Suggestion("mtp", False, "sm_120 (RTX 5070, 12 GB): faster on code; slower on chat (-1%)"),
+    "rdna4": Suggestion("mtp", False, "gfx1201 (R9700): slower on every prompt"),
+    "ampere": Suggestion("mtp", False, "sm_86 (RTX 3060, 12 GB): slower on every prompt"),
+    "other": Suggestion("mtp", False, "not measured on this kind of card"),
+}
+
+
+def suggest(klass: str) -> str:
+    """What Auto picks on this card class: DFlash2 only where it was faster on every tested prompt, MTP otherwise."""
+    row = SUGGESTED.get(klass) or SUGGESTED["other"]
+    return "dflash2" if row.drafter == "dflash2" and row.faster_everywhere else "mtp"
+
+
 # --------------------------------------------------------------------------------------------------- where the engine can run it
 #
 # The DFlash2 code (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) is compiled into the engines of DFLASH2_BACKENDS (CMakeLists.txt, STRATA_HAVE_DFLASH2);
