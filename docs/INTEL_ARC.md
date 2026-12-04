@@ -1,14 +1,12 @@
-# Intel Arc (experimental)
+# Intel Arc on Linux and Windows
 
-Strata 0.1.39 includes an **experimental Intel Arc engine**: Strata's own engine ported to SYCL (Intel oneAPI).
-maxfridbe wrote it in [#423](https://github.com/Niko1221/Strata/pull/423), with fixes from the people testing it.
-The code is in `sycl/`, and the port's own notes, measurements and maintenance procedure are in
-[docs/INTEL.md](INTEL.md). This page covers what you need, how to build it, and what has been tested.
+Strata runs on Intel Arc cards on Linux (and natively on Windows for `strata-inkling`) through its SYCL (Intel oneAPI) backends. This page is for people with
+an Arc A-series (Alchemist) or B-series (Battlemage) card. It covers the released Terminal route, what you need, how to
+build the engine from source, and which cards were tested. The port's workflow and measurements are in [INTEL.md](INTEL.md).
 
-**Experimental means:** the Intel engine is still young and Linux only. When the port arrived (0.1.39) the maintainers had no
-Intel GPU and every result on Arc hardware came from the community. Since 0.1.40.2 the maintainers also test on an Arc Pro B70
-(32 GB, `xe`) and an Arc A750 (8 GB, `i915`); the results from those two cards are marked in the table below. Other cards
-are still community reports. The NVIDIA and AMD engines are unchanged: the Intel build is a separate CMake target, off by default.
+maxfridbe wrote the port in [#423](https://github.com/Niko1221/Strata/pull/423). The code is in `sycl/` and `engine/src/inkling2/sycl/`. Intel Arc is an
+official platform since 0.1.40.2. The maintainers test on an Arc Pro B70 (32 GB), two Arc Pro B65 cards, and an Arc A750 (8 GB);
+results from other cards are community reports. The Mac build has no Intel engine; see [Windows (`strata-inkling`)](#windows) for native Windows builds.
 
 **Where the engine comes from.** There is no engine to download: on Linux setup compiles the Intel engine from
 this checkout (the same build as by hand, below). One build serves Alchemist (A-series) and Battlemage (B-series)
@@ -146,37 +144,115 @@ Things that matter on an Arc (details in INTEL.md):
 - **Do not ask for more VRAM than the card has.** On the `xe` driver, an allocation past VRAM can push buffers into
   RAM until the machine runs out of memory and stalls. Leave about 1.5 GB free.
 - `SYCL_CACHE_PERSISTENT=0`: the persistent JIT cache crashed on Xe2 during the first compile.
-- Two cards: `ONEAPI_DEVICE_SELECTOR=level_zero:*` (the image pins `level_zero:0`; `strata-sycl.sh` now passes the
-  variable through) and `--layer-split`.
-- **`--layer-split auto` on two equal cards (0.1.44, #1440):** when several splits hold all the experts and predict the
-  same speed, the search now takes the one that leaves its fullest card the most VRAM to spare (within 0.2% of the best
-  predicted time, `STRATA_SPLIT_HEADROOM_TOL`). It used to take the first one tried, which filled the second card to its
-  last MiB. A full card under `xe` moves buffers to system memory instead of failing: 2x B70 with IQ3_S, auto picked
-  K=24 (~11 tok/s) where `--layer-split 30` ran ~54. The startup line names both splits when the choice moves.
-  `STRATA_SPLIT_HEADROOM=0` keeps the old pick.
-- **Arc Pro B60:** the PCI id is `8086:e211` (`lspci -nn`, the kernel's `xe` id list files it with the BMG-G21 cards), `sycl-ls` prints
-  `Intel(R) Arc(TM) Pro B60 Graphics 20.1.0`, and `ocloc ids bmg-g21` prints 20.1.0, so `-DSTRATA_SYCL_AOT=bmg-g21` is the right target.
-  `setup_intel.py` knows both B60 ids, `e211` and `e221` (both seen on B60 cards). On a `--layer-split` the startup line "N experts are neither in VRAM nor mirrored"
-  counts the other card's layers; the lines `100% of the experts resident` that follow are the ones to read. Set `STRATA_MIRROR_MIB=0` there,
-  or the pinned mirror is allocated and not used.
-- **`setvars.sh` and `set -u`:** `source /opt/intel/oneapi/setvars.sh` in a shell with `set -u` stops at `OCL_ICD_FILENAMES: unbound variable`
-  (oneAPI 2026.1.1). Source it before `set -u`, or run `set +u` around it.
-- **Without Docker:** `sycl/serve/strata-sycl.sh` needs Docker. Natively, `source setvars.sh`, export `SYCL_CACHE_PERSISTENT=0`,
-  `ZES_ENABLE_SYSMAN=1` and `STRATA_VERIFY_DEVICE_PLAN=1`, then run `build-sycl-aot/strata` or `sycl/serve/server_intel.py` with an `exe` that does this.
-  A normal user is not in the `render` group on Ubuntu, and then `sycl-ls` shows only the CPU device.
-- `STRATA_VERIFY_NO_HOST=1` (set by `strata-sycl.sh` unless the config's `"env"` says otherwise) is needed on `xe`
-  cards when part of the experts is not in VRAM (the host-to-GPU flag stores are not visible there, NaN logits
-  otherwise) and is left off on the `i915` Arc A-series: see [INTEL.md](INTEL.md). The config's `"env"` block and any
-  `STRATA_*`, `ONEAPI_*`, `UR_*`, `IGC_*`, `SYCL_*` or `ZES_*` variable of the server's environment reach the engine
-  through `strata-sycl.sh` (for example `STRATA_MIRROR_MIB`, `IGC_EnableDPEmulation`).
+- Two cards: `ONEAPI_DEVICE_SELECTOR=level_zero:*` (the image pins `level_zero:0`; `strata-sycl.sh` passes the variable
+  through) and `--layer-split`.
+- `--layer-split auto` on two equal cards takes the split that leaves the fullest card the most VRAM to spare, within 0.2% of
+  the best predicted time (`STRATA_SPLIT_HEADROOM_TOL`). `STRATA_SPLIT_HEADROOM=0` turns that off. A full card under `xe` moves
+  buffers to system memory instead of failing. The startup line names both splits when the choice moves.
+- **Two Arc B-series cards decode faster by default.** With exactly two B-series cards (B50, B60, B65, B70, B570, B580) in a layer
+  split, the first card starts the next window while the second still checks this one (`--pipeline-windows 2`), and setup writes
+  `--spec 2` for the pair. On 2x Arc Pro B65 this decodes 17% to 23% faster than the old serial `--spec 4` setup, 5 pairs out of 5:
+  chat 71-74 tok/s against 60-63, JSON 80-83 against 67-68, code 72-78 against 59-65, plain text 67-68 against 56-57. The answers are
+  those of a serial `--spec 2` run (100 of 100 agent requests); a serial `--spec 4` run differs in a rare near-tie (3 of 100).
+  One card, an A-series card, a mixed pair and three or more cards run as before. `--pipeline-windows 0` turns it off, and a
+  `--spec` of your own, put in the config's `user_args`, is kept.
+- **Arc Pro B60:** PCI id `8086:e211` (`lspci -nn`), `sycl-ls` prints `Intel(R) Arc(TM) Pro B60 Graphics 20.1.0`, so
+  `-DSTRATA_SYCL_AOT=bmg-g21` is the right target. `setup_intel.py` knows both B60 ids, `e211` and `e221`. On a `--layer-split`
+  the startup line "N experts are neither in VRAM nor mirrored" counts the other card's layers; read the following
+  `100% of the experts resident` lines. Set `STRATA_MIRROR_MIB=0` there, or the pinned mirror is allocated and not used.
+- **`setvars.sh` and `set -u`:** `source /opt/intel/oneapi/setvars.sh` in a shell with `set -u` stops at
+  `OCL_ICD_FILENAMES: unbound variable` (oneAPI 2026.1.1). Source it before `set -u`.
+- **Without Docker:** `engine/sycl/serve/strata-sycl.sh` needs Docker. Natively, `source setvars.sh`, export `SYCL_CACHE_PERSISTENT=0`,
+  `ZES_ENABLE_SYSMAN=1` and `STRATA_VERIFY_DEVICE_PLAN=1`, then run `build-sycl-aot/strata` or `engine/sycl/serve/server_intel.py`
+  with an `exe` that does this. A normal user is not in the `render` group on Ubuntu, and then `sycl-ls` shows only the CPU.
+- `STRATA_VERIFY_NO_HOST=1` (set by `strata-sycl.sh` unless the config's `"env"` says otherwise) is needed on `xe` cards when part
+  of the experts is not in VRAM, and is left off on the `i915` A-series ([INTEL.md](INTEL.md)). The config's `"env"` block and
+  any `STRATA_*`, `ONEAPI_*`, `UR_*`, `IGC_*`, `SYCL_*` or `ZES_*` variable of the server's environment reach the engine
+  through `strata-sycl.sh`.
+
+## Tested cards
+
+> **Measured on:** the hardware in each row, Linux. Versions are the engine version of that report, not the current release.
+
+| Who | Hardware | Result | Reported in |
+| --- | --- | --- | --- |
+| Port author | Arc Pro B70 32 GB, Ubuntu 24.04, 0.1.31-sycl | Coder IQ1_M: 70-78 tok/s decode, about 790 tok/s prompt; IQ2_XS: 51-64 tok/s; 256K context | #423, [INTEL.md](INTEL.md) |
+| Community | 2x Arc Pro B70, `--layer-split` | Flash-Next IQ3_XXS 66 tok/s decode, 394 tok/s prompt | #423 |
+| Community | Arc Pro B50 16 GB | Coder IQ1_M about 23 tok/s, IQ2_XS about 25-27 tok/s, up to 128K | #423 |
+| Community | Arc B580 12 GB, WSL2 | IQ2_XS about 21 tok/s, Coder about 15 tok/s; device loss also seen | #423 |
+| Community | 2x Arc Pro B60 24 GB, `--layer-split`, Ryzen 5 5600, 64 GB, PCIe 3.0 x8 per card | Coder IQ1_M: 56.6 tok/s decode, 428 tok/s prompt (2,129 tokens); Flash-Next IQ2_XS: 58.6-61.3 tok/s decode, 436 tok/s prompt; all experts in VRAM; 8K context | [report](bench-results/2026-10-04-community-2x-arc-pro-b60/README.md) |
+| Community | One Arc Pro B60 24 GB | Coder IQ1_M with 4,042 of 12,288 experts mirrored in RAM: 11.9 tok/s decode | same |
+| Maintainers | Arc Pro B70 32 GB (xe), 0.1.40.2 and later | Flash-Next IQ3_S with 11.5k of 24.6k experts resident: 10-prompt gate passes, prompt 980-1,000 tok/s on 4K tokens, decode 30 (prose) to 41 (code) tok/s | [INTEL.md](INTEL.md#arc-pro-b70-with-a-model-that-does-not-fit-flash-next-iq3_s) |
+| Maintainers | Arc A750 8 GB (i915) | Flash-Next IQ3_XXS about 10-19 tok/s decode | [INTEL.md](INTEL.md#arc-a750-and-the-other-alchemist-cards) |
+| Maintainers | 2x Arc Pro B65 32 GB (xe), 0.2.8 | Flash-Next IQ3_S, every expert in VRAM, the JIT package build: decode 71-83 tok/s (chat, JSON, code), prompts 1,261 / 1,511 / 1,628 tok/s at 4K / 8K / 16K | the bullet above |
+
+Two cards on `xe` (2x Arc Pro B70, IQ3_S, 0.1.44): `--layer-split auto` picked a split at about 11 tok/s where
+`--layer-split 30` ran about 54. The auto choice now prefers the split with the most VRAM headroom (above).
+
+**Not tested by anyone:** `engine/sycl` (`strata` Qwen engine) natively on Windows, Arc on WSL2 with the current engine, integrated Intel GPUs other than
+the Arc B390 (see [Integrated Arc GPUs](#integrated-arc-gpus-the-b390-panther-lake)), and pictures on a Battlemage card with a GPU
+reader. Pictures work on the A750 (on by default, read on the CPU). See [INTEL.md](INTEL.md#pictures-on-an-arc).
+
+## Integrated Arc GPUs: the B390 (Panther Lake)
+
+A GPU built into the processor, such as Panther Lake's Arc B390, has no memory of its own: what the engine calls VRAM is the PC's
+RAM. On Linux the engine plans such a GPU as one pool of memory with the system (#6448). Discrete cards are not affected.
+
+- **The cache is sized from the RAM.** The room is `MemAvailable`, plus the pages the GPU driver keeps pooled from an earlier
+  load (`GPUReclaim` in `/proc/meminfo`; a kernel that reports 0 there, as 7.0 did in #2412, adds nothing), less a headroom left
+  for the rest of the system (`STRATA_UMA_HEADROOM_GIB`, 6 GiB unless set). The start prints these figures in one line. Level
+  Zero's own free figure is not used on such a GPU.
+- **No second copy in the same RAM.** With `--expert-cache auto` there is no pinned mirror: the experts the cache cannot hold
+  are read from the file by the host (or, with `STRATA_VERIFY_NO_HOST`, refused, below). The prompt loan's mirror is off
+  (`STRATA_LEND_MIRROR=N` turns it on, with `STRATA_MIRROR_MIB` for its room when the cache is automatic). With a cache size
+  you give, the mirror gets the rest of the pool less `--vram-reserve-mib`. KV streaming is not turned on by itself.
+- **A model that does not fit is refused at once.** With `--stream-experts` and `STRATA_VERIFY_NO_HOST`, an automatic cache that
+  cannot hold every expert ends the start as soon as it is sized, with how many experts and GiB are short, instead of after
+  the fill.
+- `STRATA_UMA=0` plans the GPU as a card, as before; `STRATA_UMA=1` plans any GPU as one that shares the RAM.
+
+`./setup.sh --backend sycl` still stops at built-in graphics, so such a GPU runs from a run config written by hand.
+
+> **Measured on:** Arc Pro B390 (Panther Lake, 8086:b086, xe), Core Ultra X9 388H, 62 GiB LPDDR5X shared, Linux 7.2, compute
+> runtime 26.35, Swift 1.5 IQ3_XXS with `--expert-cache auto --stream-experts` at a 128K context. At each of three starts all
+> 24,576 experts were in one 39.97 GiB cache with no mirror, and at least 6.2 GiB of RAM stayed available. Decode: 26.3 tok/s on
+> a code prompt and 20.4 on the answer to a 6K prompt (19.1 and 13.3 before this planning, with a cache of 8,400-13,400 slots
+> and a 19-25 GiB mirror). A 6K prompt is read at about 335 tok/s, against about 394 before.
 
 ## Windows
 
-There is no Windows path yet. `setup --backend sycl` on Windows stops and points here. oneAPI exists for Windows,
-but `sycl/CMakeLists.txt` uses GCC-style flags (`-mavx512f`, `-fp-model=precise`, `-qmkl`) and the runner is a
-bash/Docker script, so a native Windows build would need work. Nobody has tried it. WSL2 with an Arc has been
-used by one tester (the B580 row above), but setup cannot detect the card there, because it reads `/sys/class/drm`,
-which WSL2 does not have.
+`strata-inkling` (`engine/src/inkling2`) builds and runs natively on Windows 11 with Visual Studio 2022 Build Tools and the Intel oneAPI DPC++ compiler (`icx` 2026.1 or newer, plus `ocloc` for Battlemage AOT targets). No oneMKL installation is needed (`-DSTRATA_SYCL_NO_ONEMKL=ON`): all dense, MoE (`.strata` SQ-20 and GGUF `IQ3_S` / `GSQ-RCO` / `UD-Q4_K_XL`), FlashPrefill, Split-K FlashDecoding, and VNNI `joint_matrix` XMX kernels are native `SG16` / `SG32` SYCL.
+
+From a Developer Command Prompt with oneAPI `setvars.bat` initialized:
+
+```bat
+cmake -S engine\src\inkling2 -B build-sycl-win -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx ^
+  -DSTRATA_ENABLE_SYCL=ON -DSTRATA_SYCL_NO_ONEMKL=ON ^
+  "-DSTRATA_SYCL_TARGETS=spir64,intel_gpu_bmg_g21,intel_gpu_bmg_g31"
+cmake --build build-sycl-win --target strata-inkling
+```
+
+Running on Windows:
+
+- Always set `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` so SYCL selects the discrete Arc GPU over Level Zero.
+- In zero-oneMKL builds on a machine with an Arc Battlemage GPU (checked before the runtime starts), `UR_LOADER_USE_LEVEL_ZERO_V2=1` (immediate command lists) and SYCL `command_graph` decode replay are enabled automatically unless overridden.
+- For DFlash 2 speculative decoding, set `STRATA_INK_DRAFTER=dflash2` and pass `--draft dflash2` (or `--draft on`).
+- Default mode is 100% lossless/exact (`chunk=4096` for single-slot `<=128K`, register-direct `BK=64` XMX FlashAttention-2, `BN=128` contiguous-`h_act` XMX MoE including 2-term `BK=16` exact GGUF MoE, 2-term BF16 XMX dense/controller GEMMs, 16B-aligned `SG32` GGUF MoE decode/verify, 2,048-entry SWA ring, and 0-ULP speculative tree + linear verify parity); pass `--turbo` (`STRATA_INK_INTELARC=1` + `STRATA_INK_TAIL_SKIP=turbo`) to opt into `Q8_ROW` trunk/unembed compaction, load-time `MX8 -> SF4` and GGUF `Q8_0 -> SF4` Coda transcoding, Hybrid KV (`40` lossless FP16 SWA visits + `8` `FP8_E4M3` global visits), Quest Block-TopK (`128` prefill / `96` decode blocks), VNNI `joint_matrix` INT8/FP16 XMX prefill & decode, and router tail-skip.
+- Every prefill and long-context attention launch is sub-chunked well below the ~2 s Windows GPU TDR limit so long contexts run without device resets or host spill.
+- **Measured on one Arc Pro B70 32 GB (Windows 11, `--max-context 131072`, `--draft dflash2`, all 3,072 experts in VRAM, zero spill across 4K–128K):**
+  - **`Inkling-2-Mini SQ-20 v2` (`.strata`):**
+    - **Lossless Default (`dflash2`):** `1,812.5 tok/s` prompt / `178.9 tok/s` gen (`96.7` non-repeating prose) at 4K; `1,582.0` / `97.1 tok/s` (`151.8` prose) at 32K; `1,382.2` / `121.5 tok/s` at 64K; `1,097.1` / `97.1 tok/s` (`123.9` prose) at 128K (`0-ULP` `--spec-check 64`, `--ring-check 128` `ok`, `25.91 GiB` peak VRAM, `0.06 GiB` shared).
+    - **Opt-in `--turbo` (`dflash2`):** `2,549.6 tok/s` prompt / `211.7 tok/s` gen (`92.7` prose) at 4K; `2,333.0` / `199.1 tok/s` (`136.8` synthetic) at 32K; `2,313.7` / `163.8 tok/s` at 64K; `2,293.6` (`2,254.6` prose) / `165.7 tok/s` at 128K (`21.24 GiB` peak VRAM, `9.96 GiB` free headroom, `0.07 GiB` shared).
+  - **`Inkling-2-Mini GSQ-RCO IQ3_S` (`.gguf`, `10.64 GiB`):**
+    - **Lossless Default (`dflash2`):** `1,382.9 tok/s` prompt (`1,682.9` 1-term) / `157.6–158.8 tok/s` gen at 4K; `1,243.0` (`1,483.5` 1-term) / `134.3 tok/s` prose (`83.7–87.3` synthetic) at 32K; `1,114.6` (`1,303.6` 1-term) / `138.8 tok/s` at 64K; `837.5` (`957.0` 1-term) / `110.6 tok/s` prose (`84.6–85.9` synthetic) at 128K (`0-ULP` `--spec-check 64`, `--ring-check 128` `ok`, `6/7` prompts bit-identical to scalar FP32 including `long4k`, `19.84 GiB` peak VRAM, `0.07 GiB` shared).
+    - **Opt-in `--turbo` (`dflash2`):** `2,273.5 tok/s` prompt / `175.1 tok/s` gen at 4K; `2,105.5–2,109.1` / `159.8 tok/s` prose (`103.5` synthetic) at 32K; `2,090.3` / `178.9 tok/s` at 64K; `1,823.9` (`1,804.7` prose) / `158.2 tok/s` prose (`133.3` synthetic) at 128K (`16.88 GiB` peak VRAM, `14.3 GiB` free headroom, `0.07 GiB` shared).
+  - **`Inkling-2-Mini UD-Q4_K_XL` (`.gguf`, `16.42 GiB`):**
+    - **Lossless Default (`dflash2`):** `1,780.9–1,817.6 tok/s` prompt / `174.4–175.8 tok/s` gen at 4K; `1,546.4–1,588.9` / `151.0 tok/s` prose (`96.1` synthetic) at 32K; `1,383.9` / `149.1 tok/s` at 64K; `994.4–1,006.4` / `122.9 tok/s` prose (`86.2–86.4` synthetic) at 128K (`0-ULP` `--spec-check 64`, `--ring-check 128` `ok`, `25.68 GiB` peak VRAM, `0.07 GiB` shared).
+    - **Opt-in `--turbo` (`dflash2`):** `2,536.7 tok/s` prompt / `198.9 tok/s` gen at 4K; `2,335.4` (`2,306.0` prose) / `188.1 tok/s` prose (`118.1` synthetic) at 32K; `2,315.9` / `202.2 tok/s` at 64K; `2,035.7` (`1,977.6` prose) / `186.2 tok/s` prose (`92.5` synthetic) at 128K (`20.86 GiB` peak VRAM, `10.3 GiB` free headroom, `0.08 GiB` shared).
+
+Note: `setup --backend sycl` and the older `engine/sycl` (`strata`) target still only support Linux. WSL2 with an Arc was used by one tester (the B580 row above), though `setup` cannot detect `/sys/class/drm` inside WSL2.
 
 ## Reporting a problem
 
