@@ -6586,6 +6586,12 @@ class ImageSources(unittest.TestCase):
         for good in ("https://example.com/a.png", "http://8.8.8.8/a.png"):
             with self.subTest(url=good):
                 _require_public(good)
+        with mock.patch.dict(os.environ, {"STRATA_IMAGE_URLS_PRIVATE": "1"}):      # the harness / trusted-LAN opt-out
+            for local in ("http://127.0.0.1:8081/x.png", "http://localhost:8081/", "http://10.0.0.5/x.png"):
+                with self.subTest(url=local):
+                    _require_public(local)
+            with self.subTest(url="file:///etc/hostname"), self.assertRaisesRegex(ValueError, "http or https"):
+                _require_public("file:///etc/hostname")                            # the opt-out never lifts the scheme rule
         self.assertTrue(_is_global("8.8.8.8"))
         self.assertFalse(_is_global("169.254.169.254"))
         self.assertFalse(_is_global("100.64.0.1"))          # carrier-grade NAT: not global either

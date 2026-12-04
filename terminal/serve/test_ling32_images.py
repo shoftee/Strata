@@ -129,7 +129,8 @@ class OpenAIPictures(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}/cat.png"
-            with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+            # this checkout's serve refuses a loopback image URL (the SSRF guard, test_only_public_image_urls_are_fetched); the fetch path is what this test checks, so the harness runs with the guard's opt-out
+            with tempfile.TemporaryDirectory() as td, vision_harness(td, env={"STRATA_IMAGE_URLS_PRIVATE": "1"}) as h:
                 body = {"max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "x"}]}]}
                 r = post_json(f"{h.base}/v1/chat/completions", body)
                 self.assertEqual(len(image_keys(h)), 1)

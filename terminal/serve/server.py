@@ -3394,7 +3394,9 @@ def _public_addresses(host: str) -> list[str]:
 def _require_public(url: str) -> None:
     """Refuse a URL that does not lead to a public host.  An image URL comes from the request, so without this the
     server fetches whatever it is pointed at on this machine's behalf and hands the bytes back: the link-local
-    metadata address a cloud instance keeps its credentials on, a service on localhost, a host on the LAN."""
+    metadata address a cloud instance keeps its credentials on, a service on localhost, a host on the LAN.
+    `STRATA_IMAGE_URLS_PRIVATE=1` relaxes this to any host that resolves, for a trusted LAN or a test harness that
+    serves the pictures from 127.0.0.1 itself; unset is the guard."""
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         raise ValueError("only an http or https image URL is fetched")
@@ -3404,7 +3406,7 @@ def _require_public(url: str) -> None:
     addresses = _public_addresses(host)
     if not addresses:
         raise ValueError(f"the host of that image URL does not resolve ({host})")
-    if not all(_is_global(a) for a in addresses):
+    if not all(_is_global(a) for a in addresses) and not os.environ.get("STRATA_IMAGE_URLS_PRIVATE"):
         # every address is checked: a name that resolves to one public and one private address must not pass on the
         # public one, or a later fetch (or a redirect) would reach the private address anyway
         raise ValueError(f"that image URL points at {host}, which is not a public address; an image URL must be "
