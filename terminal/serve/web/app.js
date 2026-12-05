@@ -221,6 +221,19 @@ function metricsAgree(live, state) {
 }
 // #7063: the 401 messages say where the key comes from, in one more sentence
 const keyFrom = () => tr("toast.keyFrom", "That is the key the server was started with: --api-key, STRATA_API_KEY, the run config's api_key, or the sk-strata- key that strata launch made when sharing beyond this computer.");
+// A hidden tab polls nothing: the loop stops at its next turn and the page polls again the moment it is shown (the Monitor's
+// averages already leave out the gap: sampleHw weighs at most HW_GAP_S between polls).
+let pollWaiting = false;
+function nextPoll() {
+  if (document.hidden) pollWaiting = true;
+  else setTimeout(poll, 1000);
+}
+function onVisible() {
+  if (document.hidden || !pollWaiting) return;   // still hidden, or the loop never stopped (its timer is still set)
+  pollWaiting = false;
+  poll();
+}
+document.addEventListener("visibilitychange", onVisible);
 async function poll() {
   const epoch = ++metricsEpoch;
   try {
@@ -231,7 +244,7 @@ async function poll() {
     } else if (r.ok) {
       const m = await r.json();
       if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
-        setTimeout(poll, 1000);
+        nextPoll();
         return;
       }
       if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
@@ -245,7 +258,7 @@ async function poll() {
     if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
   }
   if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
-  setTimeout(poll, 1000);
+  nextPoll();
 }
 
 const pillHtml = (state, text) =>
@@ -737,17 +750,24 @@ function sampleHw(hw, working, key) {
   }
 }
 
+// The Context gauge's arc (index.html's circles: r="50", turned 135° so it opens at the bottom): 270° of a circle of radius
+// 50. A part is a dash: stroke-dasharray "<its length> <the circumference>", the gap long enough to hide the rest of the circle.
+// fraction: how much of the arc, 0 to 1; length: the dash's length in the SVG's units (the track is gaugeArc(1)).
+function gaugeArc(fraction) {
+  const circumference = 2 * Math.PI * 50, length = circumference * 0.75 * Math.min(1, Math.max(0, fraction));
+  return {length, dash: `${length.toFixed(1)} ${circumference.toFixed(1)}`};
+}
 function renderContext(live, eng, last, on) {
-  const c = contextParts(live, eng, last, on), ARC = 235.6;
+  const c = contextParts(live, eng, last, on);
   // each part is drawn from the start of the arc to its own end (cached; cached + read; all three), the shorter ones on
   // top, so the round caps work like the track's: the start cap takes the first part's colour and no butt end shows
-  let at = 0;
+  let upTo = 0;
   for (const k of ["cached", "read", "answer"]) {
-    const len = c.ctx ? ARC * c[k] * c.scale / c.ctx : 0, el = $(`ctx-seg-${k}`);
-    at += len;
-    el.setAttribute("stroke-dasharray", `${at.toFixed(1)} 314.2`);
+    const part = c.ctx ? (c[k] * c.scale) / c.ctx : 0, el = $(`ctx-seg-${k}`);
+    upTo += part;
+    el.setAttribute("stroke-dasharray", gaugeArc(upTo).dash);
     el.setAttribute("stroke-dashoffset", "0");
-    el.style.opacity = len >= 1 ? "1" : "0";   // a part with nothing in it: no round dot of its colour
+    el.style.opacity = gaugeArc(part).length >= 1 ? "1" : "0";   // a part with nothing in it: no round dot of its colour
   }
   $("ctx-pct").textContent = c.pct == null ? "–" : `${c.pct}%`;
   $("ctx-pct").dataset.tone = c.tone;

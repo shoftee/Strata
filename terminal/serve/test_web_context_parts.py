@@ -28,7 +28,7 @@ class ContextParts(unittest.TestCase):
                   "  setAttribute(k, v) { this.attrs[k] = v; }, classList: {set: new Set(), toggle(c, on) { on ? this.set.add(c) : this.set.delete(c); }}});\n"
                   "const kfmt = (n) => String(n); const ctxfmt = (n) => String(n);\n"
                   + f"const {{contextParts}} = require({json.dumps(str(WEB / 'monitor-model.js'))});\n"
-                  + function_source(app, "renderContext") + body)
+                  + function_source(app, "gaugeArc") + function_source(app, "renderContext") + body)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "context_parts.js"
             path.write_text(script, encoding="utf-8")
@@ -102,6 +102,16 @@ process.stdout.write(JSON.stringify({cached: seg('cached'), read: seg('read'), a
         for k in at:
             tag = html[html.rindex("<circle", 0, at[k]):html.index("/>", at[k])]
             self.assertIn('stroke-linecap="round"', tag)
+
+    def test_the_pages_static_dashes_are_the_arcs_own(self):
+        # the track is the whole 270 degree arc and the parts start empty: the same geometry gaugeArc() draws with
+        whole, empty = self.run_js("process.stdout.write(JSON.stringify([gaugeArc(1).dash, gaugeArc(0).dash]));")
+        self.assertEqual((whole, empty), ("235.6 314.2", "0.0 314.2"))
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        self.assertIn(f'stroke-dasharray="{whole}"', html)
+        for k in ("cached", "read", "answer"):
+            tag = html[html.index(f'id="ctx-seg-{k}"'):]
+            self.assertIn(f'stroke-dasharray="{empty}"', tag[:tag.index("/>")])
 
     def test_the_legend_and_its_words(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
