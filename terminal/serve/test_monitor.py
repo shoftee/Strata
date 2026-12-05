@@ -427,15 +427,12 @@ class ConversationCacheCard(unittest.TestCase):
         self.assertIn("var(--st-danger)", css)
 
     def test_the_slot_cards_keep_the_engine_word_for_a_running_slot(self):
-        """A running slot is "decoding" in the payload (`slots_view`) and the slot rows say the same; the page maps
-        that word onto the badge and pill key "generating" (`live.state`'s word) rather than renaming the row.
-        Upstream's card names and colours follow "generating", so the mapping lives in the one place that reads slots."""
+        """A running slot is "decoding" in the payload (`slots_view`); the page maps that word onto the badge and pill key
+        "generating" (`live.state`'s word) rather than renaming the row. Upstream's card names and colours follow
+        "generating". The mapping itself is run in test_web_monitor_model (ViewAndBadges, Pills)."""
         web = Path(__file__).parent / "web"
-        html, js = (web / "index.html").read_text(encoding="utf-8"), (web / "app.js").read_text(encoding="utf-8")
+        html = (web / "index.html").read_text(encoding="utf-8")
         self.assertIn('data-s="generating"', html)               # the badge key stays upstream's word
-        self.assertIn('s.state === "decoding" ? "generating" : s.state', js)   # the single mapping, in the badge lit-set
-        self.assertIn('name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle", waiting: "Waiting for a slot"}', js)   # the rows themselves
-        self.assertIn('live.state === "generating"', js)
         css = (web / "components.css").read_text(encoding="utf-8")
         self.assertIn('.st-pill[data-state="generating"] .st-pill__dot', css)
         self.assertIn(".st-badge--generating", css)

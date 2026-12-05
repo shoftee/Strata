@@ -1,7 +1,7 @@
 """serve/test_web_load_unload.py - the web page's header carries the Load / Unload control (#3550, by sakuumomo).
 
 Pins, as text: index.html holds the header button and the Monitor's "Unloaded" badge; app.js wires the button to POST /load
-and POST /unload, holds the POST's state until a later poll agrees, answers a 401 with the key copy, and refits the header
+and POST /unload, holds the POST's state until a later poll agrees, answers a 401 with the key copy, and (run under node) refits the header
 row only when its text changed (the per-second poll does not force a layout). The behaviour itself, in a real browser, is in
 tools/webtest/browser_test.mjs ("load/unload: ...").
 
@@ -46,9 +46,19 @@ class WebLoadUnloadMarkup(unittest.TestCase):
         self.assertIn("metricsHold = {state, after: metricsEpoch};", self.js)
         self.assertIn("function metricsAgree(live, state)", self.js)
 
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page's own code")
     def test_header_refits_only_on_changed_text(self):
-        # The per-second poll re-sets the pill; the fit runs when its text actually changed.
-        self.assertIn("if (key !== lastPillText) { lastPillText = key; fitHeader(); }", self.js)
+        # The per-second poll re-sets the pills; the fit runs when their words (or the model's key for them) changed.
+        start = self.js.index("function setPills(")
+        src = self.js[start:self.js.index("\n}\n", start) + 3]
+        script = ("let fits = 0, lastPillText = null; const fitHeader = () => fits++; const el = {}; const $ = () => el;\n"
+                  "const pillHtml = (s, t) => `${s}:${t}`;\n" + src +
+                  "setPills([['generating', 'Generating · 20 tok/s']]); setPills([['generating', 'Generating · 20 tok/s']]);\n"
+                  "setPills([['idle', 'Idle']]);\n"
+                  "setPills([['generating', 'a']], 'slots'); setPills([['generating', 'b']], 'slots');\n"
+                  "process.stdout.write(String(fits));")
+        out = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60, check=True)
+        self.assertEqual(out.stdout, "3")
 
     def test_the_header_row_keeps_the_buttons_on_a_phone(self):
         self.assertIn("#unload-btn", self.css)

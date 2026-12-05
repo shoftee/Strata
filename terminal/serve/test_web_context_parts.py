@@ -1,6 +1,6 @@
 """#4636 (PR by thisisspartan, revised): the Monitor's Context fill gauge in parts - Cached (the RESUME prefix), Reading, Answer, Free -
-with the row of what the server does now in bold and a queued request said in words. Runs app.js's own contextParts() and
-renderContext() under node with stand-ins (the PR's browser test needs puppeteer-core, which no test runner has).
+with the row of what the server does now in bold and a queued request said in words. Runs monitor-model.js's contextParts() and
+app.js's renderContext() under node with stand-ins (the PR's browser test needs puppeteer-core, which no test runner has).
 
     python -m pytest serve/test_web_context_parts.py
 """
@@ -27,7 +27,8 @@ class ContextParts(unittest.TestCase):
         script = ("const els = {}; const $ = (id) => (els[id] ||= {id, textContent: '', hidden: false, dataset: {}, style: {}, attrs: {},\n"
                   "  setAttribute(k, v) { this.attrs[k] = v; }, classList: {set: new Set(), toggle(c, on) { on ? this.set.add(c) : this.set.delete(c); }}});\n"
                   "const kfmt = (n) => String(n); const ctxfmt = (n) => String(n);\n"
-                  + function_source(app, "contextParts") + function_source(app, "renderContext") + body)
+                  + f"const {{contextParts}} = require({json.dumps(str(WEB / 'monitor-model.js'))});\n"
+                  + function_source(app, "renderContext") + body)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "context_parts.js"
             path.write_text(script, encoding="utf-8")

@@ -1,6 +1,6 @@
 """The run average of the speed cards (community patch: keinebenutzer/STRATA-average-patch, MIT, made against v0.1.55 c62d5e3a; ported by hand onto rc1).
 
-serve/web/app.js (the Monitor tab's Decode and Prefill cards), serve/web/monitor.js and monitor.html (the API monitor page) and strata_cli/overview.py (the Terminal
+serve/web/monitor-model.js (the Monitor tab's Decode and Prefill cards, tested in test_web_monitor_model), serve/web/monitor.js and monitor.html (the API monitor page) and strata_cli/overview.py (the Terminal
 Overview) show, when the server is idle, the token-weighted average of the run instead of the last request's speed. Live values stay live. This file runs the
 browser code the way a page would (a few lines of node, no browser, no network) and checks that what was added is display only."""
 import json
@@ -26,45 +26,10 @@ def function_source(text: str, name: str) -> str:
     return text[start:end]
 
 
-def cards_block(text: str) -> str:
-    """The lines of renderMonitor that make the Decode and Prefill cards."""
-    start = text.index("  // the eight cards")
-    return text[start:text.index('  spark("sp-speed"', start)]
-
-
-@unittest.skipUnless(NODE, "node is needed to run the page's own code")
-class MonitorTab(unittest.TestCase):
-    """serve/web/app.js: the two cards, run with stand-ins for the page's helpers."""
-
-    def cards(self, live, last, totals):
-        block = cards_block((WEB / "app.js").read_text(encoding="utf-8"))
-        script = ("const calls = []; const setMetric = (...a) => calls.push(a); const fmt = (n, d = 0) => Number(n).toFixed(d);\n"
-                  f"function run(live, last, totals) {{\n{block}\n}}\nrun({json.dumps(live)}, {json.dumps(last)}, {json.dumps(totals)});\nconsole.log(JSON.stringify(calls));")
-        script = script.replace("spark(", "(() => {})(")
-        calls = run_node(script)
-        return {c[0]: (c[1], c[3]) for c in calls}
-
-    TOTALS = {"requests": 12, "prompt_tokens": 90000, "reused": 5000, "output_tokens": 40000, "prompt_ms": 120000.0, "decode_ms": 1000000.0}
-    LAST = {"decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
-
-    def test_idle_shows_the_run_average_for_both_cards(self):
-        cards = self.cards({"state": "idle"}, self.LAST, self.TOTALS)
-        self.assertEqual(cards["speed"], ("40.0", "Decode · run average"))
-        self.assertEqual(cards["prefill"], ("708", "Prefill · run average"), "(90000 - 5000 reused) tokens in 120 s")
-
-    def test_live_values_stay_live(self):
-        self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["speed"], ("31.5", "Decode now"))
-        self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["prefill"], ("600", "Prefill this request"))
-        self.assertEqual(self.cards({"state": "reading", "prefill_tok_s_mean": 820}, self.LAST, self.TOTALS)["prefill"], ("820", "Prefill now"))
-
-    def test_without_totals_it_is_the_last_request_and_never_an_invented_zero(self):
-        for totals in (None, {}, {"output_tokens": 0, "decode_ms": 0, "prompt_tokens": 0, "prompt_ms": 0}):
-            cards = self.cards({"state": "idle"}, self.LAST, totals)
-            self.assertEqual(cards["speed"], ("50.5", "Decode last request"), totals)
-            self.assertEqual(cards["prefill"], ("500", "Prefill last request"), totals)
-        cards = self.cards({"state": "idle"}, None, None)
-        self.assertEqual(cards["speed"], (None, "Decode"))
-        self.assertEqual(cards["prefill"], (None, "Prefill"))
+def model_cards(text: str) -> str:
+    """monitor-model.js's speedCards(): the Monitor tab's Decode and Prefill cards (their figures: test_web_monitor_model)."""
+    start = text.index("  function speedCards(")
+    return text[start:text.index("\n  }\n", start) + 5]
 
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
@@ -98,7 +63,7 @@ class AddedCodeIsDisplayOnly(unittest.TestCase):
     """What the patch added reads numbers the page already has and writes text with textContent: no request, no eval, no markup, no address."""
 
     def test_nothing_but_arithmetic_and_text(self):
-        pieces = [cards_block((WEB / "app.js").read_text(encoding="utf-8")), function_source((WEB / "monitor.js").read_text(encoding="utf-8"), "averageDecodeSpeed"),
+        pieces = [model_cards((WEB / "monitor-model.js").read_text(encoding="utf-8")), function_source((WEB / "monitor.js").read_text(encoding="utf-8"), "averageDecodeSpeed"),
                   (Path(__file__).resolve().parents[1] / "strata_cli" / "overview.py").read_text(encoding="utf-8")]
         pieces[2] = pieces[2][pieces[2].index("def run_average_speed"):pieces[2].index("def _cards")]
         forbidden = re.compile(r"\b(fetch|XMLHttpRequest|WebSocket|sendBeacon|eval|Function|import|require|innerHTML|insertAdjacentHTML|document\.write|"

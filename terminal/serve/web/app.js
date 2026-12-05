@@ -252,10 +252,9 @@ const pillHtml = (state, text) =>
   `<span class="st-pill" data-state="${state === "error" ? "queued" : state}"><span class="st-pill__dot"></span><span class="st-pill__text">${esc(text)}</span></span>`;
 
 function setPill(state, text) { setPills([[state, text]]); }
-function setPills(list) {
+// key: what makes the header refit (a poll re-sets the pills every second; refit only when their words changed)
+function setPills(list, key = list.map(([, text]) => text).join("\u0001")) {
   $("pills").innerHTML = list.map(([state, text]) => pillHtml(state, text)).join("");
-  // a poll re-sets the sentence every second; refit only when its text changed
-  const key = list.map(([, text]) => text).join("\u0001");
   if (key !== lastPillText) { lastPillText = key; fitHeader(); }
 }
 let lastPillText = null;
@@ -283,9 +282,9 @@ function imageLive(live) {
   return imageBusy;
 }
 function paintLive() { if (lastMetrics) render(lastMetrics); }
-// requests waiting their turn: for the engine (queued) and, with --parallel, for the control lines or a free slot
-// (waiting_slot: in flight on the server but not yet reading)
-const queuedOf = (live) => (live ? (live.queued || 0) + (live.waiting_slot || 0) : 0);
+// the Monitor's view model and its helpers (web/monitor-model.js); queuedOf: the requests waiting their turn, for the
+// engine (queued) and, with --parallel, for the control lines or a free slot (waiting_slot)
+const {monitorModel, contextParts, queuedOf} = StrataMonitor;
 function turnBlocksUnload(live) {
   const state = (live && live.state) || "";
   return pageBusy() || state === "reading" || state === "generating" || queuedOf(live) > 0;
@@ -391,56 +390,17 @@ $("unload-btn").onclick = async () => {
 };
 
 function render(m) {
-  const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
+  const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {};
   const last = (m.requests || [])[0];
-  // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
-  // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image POST in that window is still a load.
-  const localLoad = live.state === "unloaded" && (busy != null || imageBusy);
-  // the header pills: one per running slot when several requests run together, held briefly after running drops
-  // below 2 so a turn boundary does not flicker the view back to single
-  let multi = false;
-  if (modelOp === "load") {
-    setPill("idle", tr("model.loading", "Loading…"));
-  } else if (modelOp === "unload") {
-    setPill("idle", tr("model.unloading", "Unloading…"));
-  } else if (localLoad) {
-    setPill("idle", tr("model.loading", "Loading…"));
-  } else {
-    const nowMs = Date.now();
-    if ((live.running || 0) >= 2) lastMultiAt = nowMs;
-    multi = (live.running || 0) >= 2 || nowMs - lastMultiAt < MULTI_HOLD_MS;
-    if (multi) {
-      const pills = slotRows(live).filter((s) => s.state !== "idle" && s.state !== "waiting").map((s) => s.state === "reading"
-        ? pillHtml("reading", s.prompt_tokens
-            ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct: Math.round((100 * (s.prompt_read || 0)) / s.prompt_tokens)})
-            : tr("pill.reading", "Reading prompt"))
-        : pillHtml("generating", s.tok_s ? tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(s.tok_s, 1)})
-                                         : tr("pill.generatingPlain", "Generating")));
-      if (queuedOf(live) > 0) pills.push(pillHtml("queued", tr("pill.queued", "{n} queued", {n: queuedOf(live)})));
-      $("pills").innerHTML = pills.join("") || pillHtml("idle", tr("pill.idle", "Idle"));
-      if (lastPillText !== "\u0000pills") { lastPillText = "\u0000pills"; fitHeader(); }   // refit once, not every poll
-    } else {
-      let one;
-      if (imageLive(live)) {
-        one = ["reading", tr("pill.image", "Generating image…")];
-      } else if (live.state === "reading") {
-        const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
-        one = ["reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt")];
-      } else if (live.state === "generating") {
-        one = ["generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)})];
-      } else if (live.state === "unloaded") {
-        one = ["idle", tr("pill.unloaded", "Unloaded")];
-      } else {
-        one = ["idle", tr("pill.idle", "Idle")];
-      }
-      // a queue behind a running request is said beside it, not instead of it; with nothing running it is the whole story
-      const queued = queuedOf(live) > 0 ? ["queued", tr("pill.queued", "{n} queued", {n: queuedOf(live)})] : null;
-      const running = imageLive(live) || live.state === "reading" || live.state === "generating";
-      setPills(!queued ? [one] : running ? [one, queued] : [queued]);
-    }
-  }
+  // the multi-slot view (pills, slot rows, one context bar each) while two or more requests run, held briefly after running
+  // drops below 2 so a turn boundary does not flicker it back to single
+  const nowMs = Date.now();
+  if ((live.running || 0) >= 2) lastMultiAt = nowMs;
+  const model = monitorModel(live, {modelOp, localTurn: busy != null, imageBusy, last, totals: m.totals,
+                                    multi: (live.running || 0) >= 2 || nowMs - lastMultiAt < MULTI_HOLD_MS});
+  setPills(model.pills, model.pillsKey);
   modelButton(live);
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.memory, multi);
+  if (tab === "monitor") renderMonitor(model, m);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -647,30 +607,13 @@ function renderMemory(mem, eng) {
     tip: tipHtml("Other GPU memory", [["On the card", bytesStr(gpuRest)]])});
   drawMemBar($("vram-bar"), $("vram-legend"), vramTotal, vsegs);
 }
-// the rows of the multi-slot views: every batch slot, then each request in flight outside a slot (live.requests): the
-// one on the solo path, and those waiting for the control lines or a free slot. A server without live.requests: slots only.
-function slotRows(live) {
-  const rows = (live.slots || []).map((s) => ({...s, name: `Slot ${s.slot}`}));
-  for (const r of live.requests || []) {
-    if (r.where === "slot") continue;
-    rows.push({...r, name: r.where === "solo" ? "Solo" : r.where === "waiting" ? "Queue" : "Busy"});
-  }
-  return rows;
-}
-// a running row's context in the gauge's parts: cached (the reused prefix), read so far, and the answer so far
-function slotParts(s) {
-  if (s.state === "idle") return {cached: s.context_tokens || s.held_tokens || 0, read: 0, answer: 0};
-  const p = s.prompt_tokens || 0, cached = Math.min(s.reused || 0, p);
-  const read = s.state === "reading" ? Math.min(Math.max(0, (s.prompt_read || 0) - cached), p - cached) : p - cached;
-  return {cached, read, answer: s.state === "reading" ? 0 : Math.max(0, s.generated || 0)};
-}
-// the running slots' context fill, one row each (the single gauge is for one context); a waiting request has none yet
-function renderCtxSlots(live, eng, mem) {
+// the running slots' context fill, one row each (the single gauge is for one context); rows: the model's ctxRows
+function renderCtxSlots(rows, eng, mem) {
   if (tipIn($("ctx-slots"))) return;
   const ctx = eng.max_context || 0;
   const kv = {}; (mem && mem.slots || []).forEach((s) => { kv[s.slot] = s; });
-  $("ctx-slots").innerHTML = slotRows(live).filter((s) => s.state !== "waiting").map((s) => {
-    const c = slotParts(s), used = c.cached + c.read + c.answer;
+  $("ctx-slots").innerHTML = rows.map((s) => {
+    const c = s.parts, used = c.cached + c.read + c.answer;
     const scale = ctx && used > ctx ? ctx / used : 1;
     const w = (n) => (ctx ? ((100 * n * scale) / ctx).toFixed(1) : "0");
     const k = s.slot != null && s.where !== "solo" ? kv[s.slot] : null;
@@ -692,25 +635,13 @@ function renderCtxSlots(live, eng, mem) {
       `<span class="ctx-slot__val">${kfmt(used)}${ctx ? ` / ${ctxfmt(ctx)}` : ""}</span></div>`;
   }).join("");
 }
-// the running slots' state, one row each, when several requests run together; then the solo and waiting requests
-function renderStateSlots(live) {
-  const name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle", waiting: "Waiting for a slot"};
-  $("state-slots").innerHTML = slotRows(live).map((s) => {
-    const active = s.state !== "idle" && s.state !== "waiting";
-    const label = s.state === "decoding" && s.phase ? s.phase[0].toUpperCase() + s.phase.slice(1) : (name[s.state] || s.state);
-    const reading = s.state === "reading" && s.prompt_tokens ? Math.min(100, (100 * (s.prompt_read || 0)) / s.prompt_tokens) : null;
-    // no max_tokens (0: the rest of the context) has no end to measure against: an empty bar, as the single view shows
-    const pct = s.state === "decoding" ? (s.max_tokens > 0 ? Math.min(100, (100 * (s.generated || 0)) / s.max_tokens) : 0)
-      : reading != null ? reading : 0;
-    const detail = s.state === "decoding" ? `${fmt(s.generated || 0)} tok${s.tok_s ? ` · ${fmt(s.tok_s, 1)} t/s` : ""}`
-      : reading != null ? `${fmt(s.prompt_read || 0)} / ${fmt(s.prompt_tokens)} tok`
-      : active || s.state === "waiting" ? `${fmt(s.prompt_tokens || 0)} tok`
-      : `${fmt(s.context_tokens || s.held_tokens || 0)} tok`;
-    return `<div class="state-slot"><span class="state-slot__name">${esc(s.name)}</span>` +
-      `<div class="state-slot__mid"><div class="state-slot__top"><span>${esc(label)}</span>` +
-      `<span class="state-slot__val">${esc(detail)}</span></div>` +
-      `<div class="st-progress"><div class="st-progress__bar" style="width:${pct}%;${s.state === "reading" ? "background:var(--st-info)" : ""}"></div></div></div></div>`;
-  }).join("");
+// the running slots' state, one row each, when several requests run together; rows: the model's stateRows
+function renderStateSlots(rows) {
+  $("state-slots").innerHTML = rows.map((r) =>
+    `<div class="state-slot"><span class="state-slot__name">${esc(r.name)}</span>` +
+    `<div class="state-slot__mid"><div class="state-slot__top"><span>${esc(r.label)}</span>` +
+    `<span class="state-slot__val">${esc(r.detail)}</span></div>` +
+    `<div class="st-progress"><div class="st-progress__bar" style="width:${r.pct}%;${r.state === "reading" ? "background:var(--st-info)" : ""}"></div></div></div></div>`).join("");
 }
 
 /* The machine's PCIe link for the PCIe card: with several cards the one with the slowest link (gpu_pcie_bottleneck, which the server names
@@ -806,33 +737,6 @@ function sampleHw(hw, working, key) {
   }
 }
 
-// The Context fill gauge (#4636, from PR #4636 by thisisspartan): the window split into what the engine already had cached, what is
-// being read, the answer so far and what is free. While a request runs it reads the live row (reused is the RESUME prefix; prompt_read
-// counts the reused part too); idle, the last request's prompt and answer show as cached, but only while that request's engine
-// process is the one running now (after a restart the cache is gone). A request larger than the window scales the parts down and turns
-// the percent red; 85 % and above is amber. `on` is the Model-state key: reading and generating light their row, a queued request says so.
-function contextParts(live, eng, last, on) {
-  const ctx = eng.max_context || 0;
-  let cached = 0, read = 0, answer = 0;
-  if (live.state === "reading" || live.state === "generating") {
-    const p = live.prompt_tokens || 0;
-    cached = Math.min(live.reused || 0, p);
-    read = live.state === "generating" ? p - cached
-         : Math.min(Math.max(0, (live.prompt_read || 0) - cached), p - cached);
-    answer = live.state === "generating" ? Math.max(0, live.generated || 0) : 0;
-  } else if (live.state === "idle" && last && !(eng.gen != null && last.gen != null && last.gen !== eng.gen)) {
-    cached = (last.prompt_tokens || 0) + (last.output_tokens || 0);
-  }
-  const used = cached + read + answer, scale = ctx > 0 && used > ctx ? ctx / used : 1;
-  const pct = ctx ? Math.round(Math.min(1, used / ctx) * 100) : null;
-  // the gauge draws the running request whenever there is one, so its row stays lit and the queue note is left out even
-  // while another request waits behind it (`on` says "queued" then)
-  const running = live.state === "reading" || live.state === "generating";
-  const doing = running ? live.state : on;
-  return {ctx, cached, read, answer, used, free: Math.max(0, ctx - used), scale, pct,
-          tone: ctx > 0 && used > ctx ? "danger" : pct != null && pct >= 85 ? "warn" : "",
-          now: doing === "reading" ? "read" : doing === "generating" ? "answer" : null, queued: on === "queued" && !running};
-}
 function renderContext(live, eng, last, on) {
   const c = contextParts(live, eng, last, on), ARC = 235.6;
   // each part is drawn from the start of the arc to its own end (cached; cached + read; all three), the shorter ones on
@@ -854,82 +758,29 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, multiSlot) {
-  // model state
-  // A local turn keeps metrics on "unloaded" for the whole engine start.
-  const imageNow = imageLive(live);
-  const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
-  const on = !modelOp && queuedOf(live) > 0 ? "queued" : live.state;
-  // when several slots run at once the slot rows carry the state instead of the one progress bar; any slot's state
-  // lights its badge (the engine calls decoding "decoding", the badge's key is "generating")
-  const multiView = multiSlot && !modelOp && !starting;
-  const lit = new Set([on, live.state]);
-  // (an idle slot beside busy ones does not make the model idle: only the busy slots light a badge)
-  if (multiView) for (const s of slotRows(live)) if (s.state !== "idle") lit.add(s.state === "decoding" ? "generating" : s.state === "waiting" ? "queued" : s.state);
-  for (const b of document.querySelectorAll("#state-badges .st-badge"))
-    b.classList.toggle("on", lit.has(b.dataset.s) && !(starting && b.dataset.s === "unloaded"));
+// model: monitorModel()'s answer for this poll (the state, pills, badges, slot rows, Speed and Prefill); m: the whole /metrics
+function renderMonitor(model, m) {
+  const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
+  const requests = m.requests || [], totals = m.totals, mem = m.memory, last = requests[0];
+  let kept = m.requests_kept;
+  const multiView = model.view === "multi";
+  const lit = new Set(model.badges);
+  for (const b of document.querySelectorAll("#state-badges .st-badge")) b.classList.toggle("on", lit.has(b.dataset.s));
   $("state-single").hidden = multiView;
   $("state-slots").hidden = !multiView;
   if (multiView) {
-    renderStateSlots(live);
+    renderStateSlots(model.stateRows);
   } else {
     const prog = $("state-progress");
-    let label = "Waiting for a request", detail = "", pct = 0;
-    if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
-      label = "Loading";
-      delete prog.dataset.tone;
-      detail = "The model is loading.";
-    } else if (imageNow && (live.state === "unloaded" || live.state === "reading" || live.state === "generating" || live.state === "idle")) {
-      label = live.state === "unloaded" ? "Loading" : "Generating image";
-      delete prog.dataset.tone;
-      detail = live.state === "unloaded" ? "The model is loading." : "An image is generating. It finishes on its own.";
-    } else if (modelOp === "unload") {
-      label = "Unloading";
-      delete prog.dataset.tone;
-      detail = "Freeing the GPU.";
-    } else if (live.state === "reading") {
-      label = "Reading prompt";
-      prog.dataset.tone = "info";
-      if (live.prompt_total) {
-        pct = (100 * live.prompt_read) / live.prompt_total;
-        detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
-      } else {
-        detail = `${fmt(live.prompt_tokens)} tokens`;
-      }
-    } else if (live.state === "generating") {
-      label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
-      delete prog.dataset.tone;
-      pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
-      detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
-    } else if (live.state === "unloaded") {
-      label = "Unloaded";
-      delete prog.dataset.tone;
-      detail = "Load brings it back. A message does too.";
-    } else if (last) {
-      delete prog.dataset.tone;
-      detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
-    }
-    $("state-label").textContent = label;
-    $("state-detail").textContent = detail;
-    $("state-bar").style.width = `${pct}%`;
+    if (model.state.tone) prog.dataset.tone = model.state.tone; else delete prog.dataset.tone;
+    $("state-label").textContent = model.state.label;
+    $("state-detail").textContent = model.state.detail;
+    $("state-bar").style.width = `${model.state.pct}%`;
   }
 
-  // the eight cards
-  // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
-  // (token-weighted, the same figure the engine's DONE lines and Prometheus report). Live stays live.
-  const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > 0 ? totals.output_tokens / (totals.decode_ms / 1000) : null;
-  const readTokens = totals ? totals.prompt_tokens - (totals.reused || 0) : 0;
-  const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
-  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
-  setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? ((live.running || 0) >= 2 ? "Decode now · all requests" : "Decode now") : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
-  // the live figure only while a request runs; unloaded (or idle) falls back to the run average like the label says
-  const prefill = live.state === "reading" || live.state === "generating" ? live.prefill_tok_s_mean
-                : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
-  setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
-            // with several running, the figure is the newest running request's own (the slot rows have the others')
-            (live.running || 0) >= 2 && (live.state === "reading" || live.state === "generating") ? "Prefill · newest request" :
-            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
+  // the eight cards; Speed and Prefill say what the model worked out (live while a request runs, else the run's average)
+  setMetric("speed", model.speed.value, "t/s", model.speed.label);
+  setMetric("prefill", model.prefill.value, "t/s", model.prefill.label);
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
   if (speedWinSince !== (totals && totals.since)) { speedWin = new Map(); speedWinSince = totals && totals.since; pullSpeedWindow(); }
@@ -1029,7 +880,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, 
   if (!multiView) dropTipIn($("ctx-slots"));       // a tip on a slot row that goes away must not keep the rows frozen
   $("ctx-single").hidden = multiView;
   $("ctx-slots").hidden = !multiView;
-  if (multiView) renderCtxSlots(live, eng, mem); else renderContext(live, eng, last, on);
+  if (multiView) renderCtxSlots(model.ctxRows, eng, mem); else renderContext(live, eng, last, model.on);
   // the memory bars: system RAM split by what holds it, and the card's memory split by type
   // the figure beside the bar title is the total the bar is drawn against, not one segment of it
   $("slots-text").textContent = mem && mem.gpu_mem_used != null ? `${gb(mem.gpu_mem_used)} GB`
