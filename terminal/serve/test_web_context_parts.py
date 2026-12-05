@@ -57,6 +57,12 @@ class ContextParts(unittest.TestCase):
         self.assertEqual((c["now"], c["queued"]), (None, True))
         self.assertEqual(c["cached"], 120)
 
+    def test_a_queue_behind_a_running_request_keeps_its_row_lit_and_says_nothing_of_waiting(self):
+        c = self.parts({"state": "generating", "queued": 2, "prompt_tokens": 1000, "generated": 50}, {"max_context": 16384}, None, "queued")
+        self.assertEqual((c["now"], c["queued"], c["answer"]), ("answer", False, 50))
+        c = self.parts({"state": "reading", "queued": 1, "prompt_tokens": 1000, "prompt_read": 400}, {"max_context": 16384}, None, "queued")
+        self.assertEqual((c["now"], c["queued"]), ("read", False))
+
     def test_idle_shows_the_last_request_as_cached_only_on_the_same_engine_process(self):
         last = {"prompt_tokens": 5000, "output_tokens": 500, "gen": 3}
         self.assertEqual(self.parts({"state": "idle"}, {"max_context": 16384, "gen": 3}, last)["cached"], 5500)

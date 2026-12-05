@@ -48,7 +48,7 @@ class WebLoadUnloadMarkup(unittest.TestCase):
 
     def test_header_refits_only_on_changed_text(self):
         # The per-second poll re-sets the pill; the fit runs when its text actually changed.
-        self.assertIn("if (text !== lastPillText) { lastPillText = text; fitHeader(); }", self.js)
+        self.assertIn("if (key !== lastPillText) { lastPillText = key; fitHeader(); }", self.js)
 
     def test_the_header_row_keeps_the_buttons_on_a_phone(self):
         self.assertIn("#unload-btn", self.css)

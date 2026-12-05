@@ -251,10 +251,12 @@ async function poll() {
 const pillHtml = (state, text) =>
   `<span class="st-pill" data-state="${state === "error" ? "queued" : state}"><span class="st-pill__dot"></span><span class="st-pill__text">${esc(text)}</span></span>`;
 
-function setPill(state, text) {
-  $("pills").innerHTML = pillHtml(state, text);
+function setPill(state, text) { setPills([[state, text]]); }
+function setPills(list) {
+  $("pills").innerHTML = list.map(([state, text]) => pillHtml(state, text)).join("");
   // a poll re-sets the sentence every second; refit only when its text changed
-  if (text !== lastPillText) { lastPillText = text; fitHeader(); }
+  const key = list.map(([, text]) => text).join("\u0001");
+  if (key !== lastPillText) { lastPillText = key; fitHeader(); }
 }
 let lastPillText = null;
 // The pill's sentence is the first thing the header row can spare when it runs out of room.
@@ -414,21 +416,27 @@ function render(m) {
       if (live.queued > 0) pills.push(pillHtml("queued", tr("pill.queued", "{n} queued", {n: live.queued})));
       $("pills").innerHTML = pills.join("") || pillHtml("idle", tr("pill.idle", "Idle"));
       if (lastPillText !== "\u0000pills") { lastPillText = "\u0000pills"; fitHeader(); }   // refit once, not every poll
-    } else if (imageLive(live)) {
-      setPill("reading", tr("pill.image", "Generating image…"));
-    } else if (live.state === "reading") {
-      const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
-      setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
-    } else if (live.state === "generating") {
-      setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}));
-    } else if (live.state === "unloaded") {
-      setPill("idle", tr("pill.unloaded", "Unloaded"));
     } else {
-      setPill("idle", tr("pill.idle", "Idle"));
+      let one;
+      if (imageLive(live)) {
+        one = ["reading", tr("pill.image", "Generating image…")];
+      } else if (live.state === "reading") {
+        const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
+        one = ["reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt")];
+      } else if (live.state === "generating") {
+        one = ["generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)})];
+      } else if (live.state === "unloaded") {
+        one = ["idle", tr("pill.unloaded", "Unloaded")];
+      } else {
+        one = ["idle", tr("pill.idle", "Idle")];
+      }
+      // a queue behind a running request is said beside it, not instead of it; with nothing running it is the whole story
+      const queued = live.queued > 0 ? ["queued", tr("pill.queued", "{n} queued", {n: live.queued})] : null;
+      const running = imageLive(live) || live.state === "reading" || live.state === "generating";
+      setPills(!queued ? [one] : running ? [one, queued] : [queued]);
     }
   }
   modelButton(live);
-  if (!modelOp && !localLoad && !multi && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.memory, multi);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
@@ -510,8 +518,11 @@ function tipHtml(head, rows, note) {
 }
 
 // one floating tooltip, shown for whatever [data-tip] the pointer or keyboard is on. the bars are rebuilt every
-// second, so while a tip is up (tipHover) the render functions skip their rebuild and the element under the cursor stays
-let tipHover = false;
+// second, so while a tip is up the render function that owns the element under the cursor or focus (tipEl) skips its
+// rebuild and that element stays. Only that one container freezes: the rest of the tab keeps updating.
+let tipEl = null;
+const tipIn = (container) => !!(tipEl && container && container.contains(tipEl));
+function dropTipIn(container) { if (tipIn(container)) { tipEl = null; hideTip(); } }
 function showTip(html, x, y) { const t = $("tip"); t.innerHTML = html; t.hidden = false; moveTip(x, y); requestAnimationFrame(() => { if (!t.hidden) t.dataset.show = "1"; }); }
 function moveTip(x, y) {
   const t = $("tip"); if (t.hidden) return;
@@ -523,19 +534,20 @@ function moveTip(x, y) {
   t.style.left = `${left}px`; t.style.top = `${top}px`;
 }
 function hideTip() { const t = $("tip"); t.dataset.show = "0"; setTimeout(() => { if (t.dataset.show === "0") t.hidden = true; }, 140); }
-document.addEventListener("pointerover", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return; tipHover = true; showTip(el.dataset.tip, e.clientX, e.clientY); });
-document.addEventListener("pointermove", (e) => { if (tipHover && !$("tip").hidden) moveTip(e.clientX, e.clientY); });
+document.addEventListener("pointerover", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return; tipEl = el; showTip(el.dataset.tip, e.clientX, e.clientY); });
+document.addEventListener("pointermove", (e) => { if (tipEl && !$("tip").hidden) moveTip(e.clientX, e.clientY); });
 document.addEventListener("pointerout", (e) => {
   const el = e.target.closest("[data-tip]"); if (!el) return;
   if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("[data-tip]") === el) return;
-  tipHover = false; hideTip();
+  tipEl = null; hideTip();
 });
-document.addEventListener("focusin", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return; tipHover = true; const r = el.getBoundingClientRect(); showTip(el.dataset.tip, r.left + r.width / 2, r.top); });
-document.addEventListener("focusout", (e) => { if (e.target.closest("[data-tip]")) { tipHover = false; hideTip(); } });
+document.addEventListener("focusin", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return; tipEl = el; const r = el.getBoundingClientRect(); showTip(el.dataset.tip, r.left + r.width / 2, r.top); });
+document.addEventListener("focusout", (e) => { if (e.target.closest("[data-tip]")) { tipEl = null; hideTip(); } });
 window.addEventListener("scroll", () => { if (!$("tip").hidden) hideTip(); }, true);
 
 // one stacked bar + its legend; each segment and legend row carries the same tooltip
 function drawMemBar(barEl, legendEl, total, segs) {
+  if (tipIn(barEl) || tipIn(legendEl)) return;     // the bar under a tooltip keeps its elements
   const denom = Math.max(total, segs.reduce((a, s) => a + s.bytes, 0), 1);
   barEl.innerHTML = segs.map((s) => `<button class="mem-seg" style="width:${((100 * s.bytes) / denom).toFixed(2)}%;background:${memColor(s.kind)}" ` +
     `data-tip="${esc(s.tip)}" tabindex="0" aria-label="${esc(`${s.label}: ${gb(s.bytes)} GB`)}"></button>`).join("");
@@ -575,7 +587,7 @@ function reserveTip(mem, kvSession) {
 }
 // the two stacked bars: system RAM split by what holds it, and the card's memory split by type
 function renderMemory(mem, eng) {
-  if (!mem || tipHover) return;
+  if (!mem) return;
   const arena = mem.arena_bytes || 0, conv = mem.conv_bytes || 0, vision = mem.vision_bytes || 0, server = mem.server_bytes || 0;
   const engineRss = mem.engine_rss || 0, expertCache = mem.expert_cache_bytes || 0;
   const kvTotal = (mem.slots || []).reduce((a, s) => a + (s.kv_bytes || 0), 0);
@@ -634,7 +646,7 @@ function renderMemory(mem, eng) {
 }
 // the running slots' context fill, one row each (the single gauge is for one context)
 function renderCtxSlots(live, eng, mem) {
-  if (tipHover) return;
+  if (tipIn($("ctx-slots"))) return;
   const ctx = eng.max_context || 0;
   const kv = {}; (mem && mem.slots || []).forEach((s) => { kv[s.slot] = s; });
   const color = {reading: "var(--st-info)", decoding: "var(--st-accent)"};
@@ -654,14 +666,14 @@ function renderCtxSlots(live, eng, mem) {
 }
 // the running slots' state, one row each, when several requests run together
 function renderStateSlots(live) {
-  if (tipHover) return;
   const name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle"};
   $("state-slots").innerHTML = (live.slots || []).map((s) => {
     const active = s.state !== "idle";
     const label = s.state === "decoding" && s.phase ? s.phase[0].toUpperCase() + s.phase.slice(1) : (name[s.state] || s.state);
     const reading = s.state === "reading" && s.prompt_tokens ? Math.min(100, (100 * (s.prompt_read || 0)) / s.prompt_tokens) : null;
-    const pct = s.state === "decoding" && s.max_tokens ? Math.min(100, (100 * (s.generated || 0)) / s.max_tokens)
-      : reading != null ? reading : (active ? 100 : 0);
+    // no max_tokens (0: the rest of the context) has no end to measure against: an empty bar, as the single view shows
+    const pct = s.state === "decoding" ? (s.max_tokens > 0 ? Math.min(100, (100 * (s.generated || 0)) / s.max_tokens) : 0)
+      : reading != null ? reading : 0;
     const detail = s.state === "decoding" ? `${fmt(s.generated || 0)} tok${s.tok_s ? ` · ${fmt(s.tok_s, 1)} t/s` : ""}`
       : reading != null ? `${fmt(s.prompt_read || 0)} / ${fmt(s.prompt_tokens)} tok`
       : active ? `${fmt(s.prompt_tokens || 0)} tok`
@@ -785,9 +797,13 @@ function contextParts(live, eng, last, on) {
   }
   const used = cached + read + answer, scale = ctx > 0 && used > ctx ? ctx / used : 1;
   const pct = ctx ? Math.round(Math.min(1, used / ctx) * 100) : null;
+  // the gauge draws the running request whenever there is one, so its row stays lit and the queue note is left out even
+  // while another request waits behind it (`on` says "queued" then)
+  const running = live.state === "reading" || live.state === "generating";
+  const doing = running ? live.state : on;
   return {ctx, cached, read, answer, used, free: Math.max(0, ctx - used), scale, pct,
           tone: ctx > 0 && used > ctx ? "danger" : pct != null && pct >= 85 ? "warn" : "",
-          now: on === "reading" ? "read" : on === "generating" ? "answer" : null, queued: on === "queued"};
+          now: doing === "reading" ? "read" : doing === "generating" ? "answer" : null, queued: on === "queued" && !running};
 }
 function renderContext(live, eng, last, on) {
   const c = contextParts(live, eng, last, on), ARC = 235.6;
@@ -818,7 +834,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, 
   // lights its badge (the engine calls decoding "decoding", the badge's key is "generating")
   const multiView = multiSlot && !modelOp && !starting;
   const lit = new Set([on, live.state]);
-  if (multiView) for (const s of live.slots || []) lit.add(s.state === "decoding" ? "generating" : s.state);
+  // (an idle slot beside busy ones does not make the model idle: only the busy slots light a badge)
+  if (multiView) for (const s of live.slots || []) if (s.state !== "idle") lit.add(s.state === "decoding" ? "generating" : s.state);
   for (const b of document.querySelectorAll("#state-badges .st-badge"))
     b.classList.toggle("on", lit.has(b.dataset.s) && !(starting && b.dataset.s === "unloaded"));
   $("state-single").hidden = multiView;
@@ -876,7 +893,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, 
   const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
             live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
-  const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
+  // the live figure only while a request runs; unloaded (or idle) falls back to the run average like the label says
+  const prefill = live.state === "reading" || live.state === "generating" ? live.prefill_tok_s_mean
                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
             live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
@@ -975,9 +993,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, 
     : `<span class="mf-k mf-k--wide">Averages start with the first request.</span>`;
 
   // context fill (#4636): the running request in its parts, else the last one; while several slots run, one bar each
-  $("ctx-single").hidden = multiSlot;
-  $("ctx-slots").hidden = !multiSlot;
-  if (multiSlot) renderCtxSlots(live, eng, mem); else renderContext(live, eng, last, on);
+  // (the same switch as the Model state card's, so the two cards never show different views)
+  if (!multiView) dropTipIn($("ctx-slots"));       // a tip on a slot row that goes away must not keep the rows frozen
+  $("ctx-single").hidden = multiView;
+  $("ctx-slots").hidden = !multiView;
+  if (multiView) renderCtxSlots(live, eng, mem); else renderContext(live, eng, last, on);
   // the memory bars: system RAM split by what holds it, and the card's memory split by type
   // the figure beside the bar title is the total the bar is drawn against, not one segment of it
   $("slots-text").textContent = mem && mem.gpu_mem_used != null ? `${gb(mem.gpu_mem_used)} GB`
