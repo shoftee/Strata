@@ -606,7 +606,9 @@ class PickSlot(unittest.TestCase):
         v = e.slots_view()
         self.assertEqual((v[0]["request_id"], v[0]["prompt_read"], v[0]["reused"], v[0]["prefill_tok_s"]), ("a", 700, 300, 812.5))
         self.assertEqual((v[1]["request_id"], v[1]["reused"], v[1]["prefill_tok_s"]), ("b", 10, 400.0))
-        e.admit_live = None                                     # no longer on the control lines: the row's own copy
+        e.progress, e.reused = None, 8192           # a yielded read admitted again: RESUME came, no PP line yet
+        self.assertEqual(e.slots_view()[0]["prompt_read"], 8192)   # it stands where it left off, not at 0
+        e.admit_live = None                                    # no longer on the control lines: the row's own copy
         self.assertEqual(e.slots_view()[0]["prompt_read"], 0)
 
     def test_solo_requests(self):

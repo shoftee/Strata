@@ -3015,6 +3015,8 @@ class StrataEngine:
                 progress = self.progress
                 if progress:
                     row["prompt_read"] = progress[0]
+                elif self.reused:   # before its first PP line the read stands at its RESUME point (a yielded read: not 0)
+                    row["prompt_read"] = max(row["prompt_read"] or 0, self.reused)
                 row["reused"] = self.reused or 0
                 row["prefill_tok_s"] = self.prefill_tok_s_mean
             view.append(row)
