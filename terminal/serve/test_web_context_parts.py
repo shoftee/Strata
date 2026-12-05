@@ -86,10 +86,21 @@ const seg = (k) => [Number(els['ctx-seg-' + k].attrs['stroke-dasharray'].split('
 process.stdout.write(JSON.stringify({cached: seg('cached'), read: seg('read'), answer: seg('answer'), pct: els['ctx-pct'].textContent,
   sub: els['ctx-sub'].textContent, now: ['cached', 'read', 'answer', 'free'].filter(k => els['ctx-row-' + k].classList.set.has('is-now')),
   legend: ['cached', 'read', 'answer', 'free'].map(k => els['ctx-leg-' + k].textContent), note: els['ctx-note'].hidden}));""")
-        self.assertEqual(got["cached"], [47.1, -0.0])
-        self.assertEqual(got["read"], [94.2, -47.1])
-        self.assertEqual(got["answer"], [47.1, -141.4])
+        # each part runs from the arc's start to its own end (cached 200, + read 400, + answer 200 of 1000 on a 235.6 arc)
+        self.assertEqual(got["cached"], [47.1, 0])
+        self.assertEqual(got["read"], [141.4, 0])
+        self.assertEqual(got["answer"], [188.5, 0])
         self.assertEqual((got["pct"], got["sub"], got["now"], got["legend"], got["note"]), ("80%", "800 / 1000", ["answer"], ["200", "400", "200", "200"], True))
+
+    def test_the_parts_have_the_tracks_round_caps_and_the_shortest_is_drawn_last(self):
+        # the round start of the track shows the first part's colour; the longest part is at the bottom
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        at = {k: html.index(f'id="ctx-seg-{k}"') for k in ("cached", "read", "answer")}
+        self.assertLess(at["answer"], at["read"])
+        self.assertLess(at["read"], at["cached"])
+        for k in at:
+            tag = html[html.rindex("<circle", 0, at[k]):html.index("/>", at[k])]
+            self.assertIn('stroke-linecap="round"', tag)
 
     def test_the_legend_and_its_words(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")

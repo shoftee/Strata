@@ -434,7 +434,7 @@ class ConversationCacheCard(unittest.TestCase):
         html, js = (web / "index.html").read_text(encoding="utf-8"), (web / "app.js").read_text(encoding="utf-8")
         self.assertIn('data-s="generating"', html)               # the badge key stays upstream's word
         self.assertIn('s.state === "decoding" ? "generating" : s.state', js)   # the single mapping, in the badge lit-set
-        self.assertIn('name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle"}', js)   # the rows themselves
+        self.assertIn('name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle", waiting: "Waiting for a slot"}', js)   # the rows themselves
         self.assertIn('live.state === "generating"', js)
         css = (web / "components.css").read_text(encoding="utf-8")
         self.assertIn('.st-pill[data-state="generating"] .st-pill__dot', css)

@@ -283,9 +283,12 @@ function imageLive(live) {
   return imageBusy;
 }
 function paintLive() { if (lastMetrics) render(lastMetrics); }
+// requests waiting their turn: for the engine (queued) and, with --parallel, for the control lines or a free slot
+// (waiting_slot: in flight on the server but not yet reading)
+const queuedOf = (live) => (live ? (live.queued || 0) + (live.waiting_slot || 0) : 0);
 function turnBlocksUnload(live) {
   const state = (live && live.state) || "";
-  return pageBusy() || state === "reading" || state === "generating" || (live && live.queued > 0);
+  return pageBusy() || state === "reading" || state === "generating" || queuedOf(live) > 0;
 }
 function setModelButton(text, title, disabled) {
   const btn = $("unload-btn");
@@ -296,7 +299,7 @@ function modelButton(live) {
   if (modelOp === "load") return setModelButton(tr("model.loading", "Loading…"), tr("model.loadingTitle", "The model is loading"), true);
   if (modelOp === "unload") return setModelButton(tr("model.unloading", "Unloading…"), tr("model.unloadingTitle", "The model is unloading"), true);
   const state = (live && live.state) || "";
-  const metricsBusy = state === "reading" || state === "generating" || (live && live.queued > 0);
+  const metricsBusy = state === "reading" || state === "generating" || queuedOf(live) > 0;
   const imageNow = imageLive(live);
   const unload = tr("model.unload", "Unload");
   if (state === "unloaded") {
@@ -340,7 +343,7 @@ $("unload-btn").onclick = async () => {
   if (loadingNow) toast("info", tr("model.loadingToast", "Loading the model"), tr("model.fewMinutes", "This can take a few minutes."));
   const remember = (state) => {
     if (!lastMetrics) lastMetrics = {};
-    lastMetrics.live = Object.assign({}, lastMetrics.live, {state, queued: 0});
+    lastMetrics.live = Object.assign({}, lastMetrics.live, {state, queued: 0, waiting_slot: 0});
     metricsHold = {state, after: metricsEpoch};
   };
   try {
@@ -407,13 +410,13 @@ function render(m) {
     if ((live.running || 0) >= 2) lastMultiAt = nowMs;
     multi = (live.running || 0) >= 2 || nowMs - lastMultiAt < MULTI_HOLD_MS;
     if (multi) {
-      const pills = (live.slots || []).filter((s) => s.state !== "idle").map((s) => s.state === "reading"
+      const pills = slotRows(live).filter((s) => s.state !== "idle" && s.state !== "waiting").map((s) => s.state === "reading"
         ? pillHtml("reading", s.prompt_tokens
             ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct: Math.round((100 * (s.prompt_read || 0)) / s.prompt_tokens)})
             : tr("pill.reading", "Reading prompt"))
         : pillHtml("generating", s.tok_s ? tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(s.tok_s, 1)})
                                          : tr("pill.generatingPlain", "Generating")));
-      if (live.queued > 0) pills.push(pillHtml("queued", tr("pill.queued", "{n} queued", {n: live.queued})));
+      if (queuedOf(live) > 0) pills.push(pillHtml("queued", tr("pill.queued", "{n} queued", {n: queuedOf(live)})));
       $("pills").innerHTML = pills.join("") || pillHtml("idle", tr("pill.idle", "Idle"));
       if (lastPillText !== "\u0000pills") { lastPillText = "\u0000pills"; fitHeader(); }   // refit once, not every poll
     } else {
@@ -431,7 +434,7 @@ function render(m) {
         one = ["idle", tr("pill.idle", "Idle")];
       }
       // a queue behind a running request is said beside it, not instead of it; with nothing running it is the whole story
-      const queued = live.queued > 0 ? ["queued", tr("pill.queued", "{n} queued", {n: live.queued})] : null;
+      const queued = queuedOf(live) > 0 ? ["queued", tr("pill.queued", "{n} queued", {n: queuedOf(live)})] : null;
       const running = imageLive(live) || live.state === "reading" || live.state === "generating";
       setPills(!queued ? [one] : running ? [one, queued] : [queued]);
     }
@@ -644,31 +647,56 @@ function renderMemory(mem, eng) {
     tip: tipHtml("Other GPU memory", [["On the card", bytesStr(gpuRest)]])});
   drawMemBar($("vram-bar"), $("vram-legend"), vramTotal, vsegs);
 }
-// the running slots' context fill, one row each (the single gauge is for one context)
+// the rows of the multi-slot views: every batch slot, then each request in flight outside a slot (live.requests): the
+// one on the solo path, and those waiting for the control lines or a free slot. A server without live.requests: slots only.
+function slotRows(live) {
+  const rows = (live.slots || []).map((s) => ({...s, name: `Slot ${s.slot}`}));
+  for (const r of live.requests || []) {
+    if (r.where === "slot") continue;
+    rows.push({...r, name: r.where === "solo" ? "Solo" : r.where === "waiting" ? "Queue" : "Busy"});
+  }
+  return rows;
+}
+// a running row's context in the gauge's parts: cached (the reused prefix), read so far, and the answer so far
+function slotParts(s) {
+  if (s.state === "idle") return {cached: s.context_tokens || s.held_tokens || 0, read: 0, answer: 0};
+  const p = s.prompt_tokens || 0, cached = Math.min(s.reused || 0, p);
+  const read = s.state === "reading" ? Math.min(Math.max(0, (s.prompt_read || 0) - cached), p - cached) : p - cached;
+  return {cached, read, answer: s.state === "reading" ? 0 : Math.max(0, s.generated || 0)};
+}
+// the running slots' context fill, one row each (the single gauge is for one context); a waiting request has none yet
 function renderCtxSlots(live, eng, mem) {
   if (tipIn($("ctx-slots"))) return;
   const ctx = eng.max_context || 0;
   const kv = {}; (mem && mem.slots || []).forEach((s) => { kv[s.slot] = s; });
-  const color = {reading: "var(--st-info)", decoding: "var(--st-accent)"};
-  $("ctx-slots").innerHTML = (live.slots || []).map((s) => {
-    const used = s.state === "idle" ? (s.context_tokens || s.held_tokens || 0) : (s.prompt_tokens || 0) + (s.generated || 0);
-    const frac = ctx ? Math.min(1, used / ctx) : 0;
-    const k = kv[s.slot];
-    const tip = tipHtml(`Slot ${s.slot} · ${s.state}`,
+  $("ctx-slots").innerHTML = slotRows(live).filter((s) => s.state !== "waiting").map((s) => {
+    const c = slotParts(s), used = c.cached + c.read + c.answer;
+    const scale = ctx && used > ctx ? ctx / used : 1;
+    const w = (n) => (ctx ? ((100 * n * scale) / ctx).toFixed(1) : "0");
+    const k = s.slot != null && s.where !== "solo" ? kv[s.slot] : null;
+    const tip = tipHtml(`${s.name} · ${s.state}`,
       [["Context", ctx ? `${fmt(used)} / ${fmt(ctx)} tokens` : `${fmt(used)} tokens`],
+       s.state !== "idle" && c.cached ? ["Cached", `${fmt(c.cached)} tokens`] : null,
+       s.state === "reading" ? ["Read so far", `${fmt(c.read)} tokens`] : null,
+       s.state !== "idle" && s.state !== "reading" ? ["Answer", `${fmt(c.answer)} tokens`] : null,
        k && k.kv_bytes ? ["KV footprint", `${gb(k.kv_bytes, 2)} GB`] : null,
-       mem && mem.kv_session_bytes ? ["Reserved", `${gb(mem.kv_session_bytes, 2)} GB pinned at load`] : null,
+       k && mem && mem.kv_session_bytes ? ["Reserved", `${gb(mem.kv_session_bytes, 2)} GB pinned at load`] : null,
        s.tok_s ? ["Speed", `${fmt(s.tok_s, 1)} tok/s`] : null]);
-    return `<div class="ctx-slot" data-tip="${esc(tip)}" tabindex="0"><span class="ctx-slot__name">Slot ${s.slot}</span>` +
-      `<div class="ctx-slot__bar"><div style="width:${(frac * 100).toFixed(1)}%;background:${color[s.state] || "var(--st-mem-system)"}"></div></div>` +
+    // an idle slot's held context is one grey part; a running one is split like the single gauge
+    const bar = s.state === "idle"
+      ? `<div style="width:${w(c.cached)}%;background:var(--st-mem-system)"></div>`
+      : `<div class="ctx-key--cached" style="width:${w(c.cached)}%"></div><div class="ctx-key--read" style="width:${w(c.read)}%"></div>` +
+        `<div class="ctx-key--answer" style="width:${w(c.answer)}%"></div>`;
+    return `<div class="ctx-slot" data-tip="${esc(tip)}" tabindex="0"><span class="ctx-slot__name">${esc(s.name)}</span>` +
+      `<div class="ctx-slot__bar">${bar}</div>` +
       `<span class="ctx-slot__val">${kfmt(used)}${ctx ? ` / ${ctxfmt(ctx)}` : ""}</span></div>`;
   }).join("");
 }
-// the running slots' state, one row each, when several requests run together
+// the running slots' state, one row each, when several requests run together; then the solo and waiting requests
 function renderStateSlots(live) {
-  const name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle"};
-  $("state-slots").innerHTML = (live.slots || []).map((s) => {
-    const active = s.state !== "idle";
+  const name = {reading: "Reading prompt", decoding: "Decoding", idle: "Idle", waiting: "Waiting for a slot"};
+  $("state-slots").innerHTML = slotRows(live).map((s) => {
+    const active = s.state !== "idle" && s.state !== "waiting";
     const label = s.state === "decoding" && s.phase ? s.phase[0].toUpperCase() + s.phase.slice(1) : (name[s.state] || s.state);
     const reading = s.state === "reading" && s.prompt_tokens ? Math.min(100, (100 * (s.prompt_read || 0)) / s.prompt_tokens) : null;
     // no max_tokens (0: the rest of the context) has no end to measure against: an empty bar, as the single view shows
@@ -676,9 +704,9 @@ function renderStateSlots(live) {
       : reading != null ? reading : 0;
     const detail = s.state === "decoding" ? `${fmt(s.generated || 0)} tok${s.tok_s ? ` · ${fmt(s.tok_s, 1)} t/s` : ""}`
       : reading != null ? `${fmt(s.prompt_read || 0)} / ${fmt(s.prompt_tokens)} tok`
-      : active ? `${fmt(s.prompt_tokens || 0)} tok`
+      : active || s.state === "waiting" ? `${fmt(s.prompt_tokens || 0)} tok`
       : `${fmt(s.context_tokens || s.held_tokens || 0)} tok`;
-    return `<div class="state-slot"><span class="state-slot__name">Slot ${s.slot}</span>` +
+    return `<div class="state-slot"><span class="state-slot__name">${esc(s.name)}</span>` +
       `<div class="state-slot__mid"><div class="state-slot__top"><span>${esc(label)}</span>` +
       `<span class="state-slot__val">${esc(detail)}</span></div>` +
       `<div class="st-progress"><div class="st-progress__bar" style="width:${pct}%;${s.state === "reading" ? "background:var(--st-info)" : ""}"></div></div></div></div>`;
@@ -807,13 +835,15 @@ function contextParts(live, eng, last, on) {
 }
 function renderContext(live, eng, last, on) {
   const c = contextParts(live, eng, last, on), ARC = 235.6;
+  // each part is drawn from the start of the arc to its own end (cached; cached + read; all three), the shorter ones on
+  // top, so the round caps work like the track's: the start cap takes the first part's colour and no butt end shows
   let at = 0;
   for (const k of ["cached", "read", "answer"]) {
     const len = c.ctx ? ARC * c[k] * c.scale / c.ctx : 0, el = $(`ctx-seg-${k}`);
-    el.setAttribute("stroke-dasharray", `${len.toFixed(1)} 314.2`);
-    el.setAttribute("stroke-dashoffset", `${(-at).toFixed(1)}`);
-    el.style.opacity = len >= 1 ? "1" : "0";
     at += len;
+    el.setAttribute("stroke-dasharray", `${at.toFixed(1)} 314.2`);
+    el.setAttribute("stroke-dashoffset", "0");
+    el.style.opacity = len >= 1 ? "1" : "0";   // a part with nothing in it: no round dot of its colour
   }
   $("ctx-pct").textContent = c.pct == null ? "–" : `${c.pct}%`;
   $("ctx-pct").dataset.tone = c.tone;
@@ -829,13 +859,13 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, 
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
   const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
-  const on = !modelOp && live.queued > 0 ? "queued" : live.state;
+  const on = !modelOp && queuedOf(live) > 0 ? "queued" : live.state;
   // when several slots run at once the slot rows carry the state instead of the one progress bar; any slot's state
   // lights its badge (the engine calls decoding "decoding", the badge's key is "generating")
   const multiView = multiSlot && !modelOp && !starting;
   const lit = new Set([on, live.state]);
   // (an idle slot beside busy ones does not make the model idle: only the busy slots light a badge)
-  if (multiView) for (const s of live.slots || []) if (s.state !== "idle") lit.add(s.state === "decoding" ? "generating" : s.state);
+  if (multiView) for (const s of slotRows(live)) if (s.state !== "idle") lit.add(s.state === "decoding" ? "generating" : s.state === "waiting" ? "queued" : s.state);
   for (const b of document.querySelectorAll("#state-badges .st-badge"))
     b.classList.toggle("on", lit.has(b.dataset.s) && !(starting && b.dataset.s === "unloaded"));
   $("state-single").hidden = multiView;
@@ -892,11 +922,13 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, mem, 
   const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
   const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
+            live.state === "generating" ? ((live.running || 0) >= 2 ? "Decode now · all requests" : "Decode now") : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
   // the live figure only while a request runs; unloaded (or idle) falls back to the run average like the label says
   const prefill = live.state === "reading" || live.state === "generating" ? live.prefill_tok_s_mean
                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
+            // with several running, the figure is the newest running request's own (the slot rows have the others')
+            (live.running || 0) >= 2 && (live.state === "reading" || live.state === "generating") ? "Prefill · newest request" :
             live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);

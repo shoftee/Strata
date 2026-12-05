@@ -163,7 +163,8 @@ main { flex: 1; min-height: 0; display: flex; }
                          font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums; }
 .ctx-slot__name, .state-slot__name { color: var(--st-ink-muted); font-weight: var(--st-fw-medium); }
 .ctx-slot__bar { height: 8px; border-radius: var(--st-r-pill); background: var(--st-surface-2); border: 1px solid var(--st-line-soft); overflow: hidden; }
-.ctx-slot__bar > div { height: 100%; border-radius: inherit; transition: width var(--st-dur) var(--st-ease); }
+.ctx-slot__bar { display: flex; }
+.ctx-slot__bar > div { height: 100%; flex: none; transition: width var(--st-dur) var(--st-ease); }
 .ctx-slot__val, .state-slot__val { color: var(--st-ink-muted); white-space: nowrap; }
 .state-slot { grid-template-columns: 46px 1fr; }
 .state-slot__mid { display: flex; flex-direction: column; gap: 4px; min-width: 0; }

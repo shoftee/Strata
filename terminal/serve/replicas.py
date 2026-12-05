@@ -484,6 +484,14 @@ class ReplicaEngine:
             base += max(1, n)
         return out
 
+    def solo_requests(self) -> set:
+        """/metrics: the requests on a batched replica's solo path (in none of its slots)."""
+        out = set()
+        for e in self.engines:
+            if int(getattr(e, "batch", 0) or 0) and hasattr(e, "solo_requests"):
+                out |= e.solo_requests()
+        return out
+
     def replica_view(self) -> list[dict]:
         """For /metrics: each replica's state, requests running, and requests routed to it so far."""
         return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],

@@ -590,6 +590,31 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[0]["generated"], 4)
         # context_tokens is the fork Monitor addition: what an idle slot still holds, for the per-slot context rows
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2, "context_tokens": 0})
+        self.assertIsNone(v[0]["request_id"])
+
+    def test_slots_view_reads_the_admitting_slot_live(self):
+        # the read on the control lines: its progress, reused prefix and prefill rate come from the engine as they arrive
+        # (the row's own copy is refreshed only after half a second of quiet), and only for that row
+        e = self.engine(2)
+        e.progress, e.reused, e.prefill_tok_s_mean = (700, 1000), 300, 812.5
+        now = time.time()
+        e.slot_live[0] = {"slot": 0, "request_id": "a", "state": "reading", "prompt_tokens": 1000, "prompt_read": 0,
+                          "generated": 0, "started": now, "first_token": None}
+        e.slot_live[1] = {"slot": 1, "request_id": "b", "state": "decoding", "prompt_tokens": 50, "generated": 3,
+                          "started": now - 2, "first_token": now - 1, "reused": 10, "prefill_tok_s": 400.0}
+        e.admit_live = e.slot_live[0]
+        v = e.slots_view()
+        self.assertEqual((v[0]["request_id"], v[0]["prompt_read"], v[0]["reused"], v[0]["prefill_tok_s"]), ("a", 700, 300, 812.5))
+        self.assertEqual((v[1]["request_id"], v[1]["reused"], v[1]["prefill_tok_s"]), ("b", 10, 400.0))
+        e.admit_live = None                                     # no longer on the control lines: the row's own copy
+        self.assertEqual(e.slots_view()[0]["prompt_read"], 0)
+
+    def test_solo_requests(self):
+        e = self.engine(2)
+        e.solo_request = None
+        self.assertEqual(e.solo_requests(), set())
+        e.solo_request = "abc"
+        self.assertEqual(e.solo_requests(), {"abc"})
 
 
 class FakeEngineCase(unittest.TestCase):
@@ -1243,6 +1268,66 @@ class ParallelService(FakeEngineCase):
         # never more than two in the slots at once (the fake logs how many were active at each admission)
         active = [int(x.split()[3]) for x in self.log.read_text().splitlines() if x.startswith("BGEN")]
         self.assertTrue(all(a <= 1 for a in active), active)
+
+
+class MonitorPlacement(FakeEngineCase):
+    """/metrics live.requests: every request in flight placed in a slot, on the solo path, or waiting; a waiting request never
+    makes the top-level state "reading"; a slot row carries its request's phase and the rate the Speed card sums."""
+
+    def test_three_requests_on_two_slots(self):
+        self.start(2)
+        texts = ["first question LONGREPLY", "second question LONGREPLY", "a third one waits for a slot"]
+        errors, seen = [], []
+
+        def go(t):
+            try:
+                self.chat(t)
+            except Exception as e:   # noqa: BLE001 - reported below
+                errors.append(e)
+
+        threads = [threading.Thread(target=go, args=(t,)) for t in texts]
+        for th in threads:
+            th.start()
+            time.sleep(0.05)
+        deadline = time.time() + 30
+        while any(th.is_alive() for th in threads) and time.time() < deadline:
+            seen.append(self.get("/metrics")["live"])
+            time.sleep(0.01)
+        for th in threads:
+            th.join(30)
+        self.assertEqual(errors, [])
+        busy = [m for m in seen if m.get("requests")]
+        self.assertTrue(busy)
+        for m in busy:
+            rows = m["requests"]
+            self.assertEqual(len(rows), m["running"])
+            self.assertEqual(m["waiting_slot"], sum(1 for r in rows if r["state"] == "waiting"))
+            for r in rows:
+                self.assertIn(r["where"], ("slot", "solo", "waiting"))
+                self.assertEqual(r["slot"] is not None, r["where"] == "slot")
+            # the top-level state follows the requests that run, never one that only waits
+            states = {r["state"] for r in rows}
+            if m["state"] == "reading":
+                self.assertIn("reading", states)
+            if not states - {"waiting"}:
+                self.assertNotIn(m["state"], ("reading", "generating"))
+            by_id = {r["id"]: r for r in rows}
+            for x in m["slots"]:
+                if x["state"] == "idle":
+                    continue
+                r = by_id.get(x["request_id"])
+                self.assertIsNotNone(r, "a busy slot's request is listed")
+                self.assertEqual(r["slot"], x["slot"])
+                self.assertIn("phase", x)
+                if x["state"] == "decoding" and r["tok_s"] is not None:
+                    self.assertEqual(x["tok_s"], r["tok_s"])
+        # with two slots and three requests, one of them waited at some point and was said to
+        self.assertTrue(any(r["where"] == "waiting" for m in busy for r in m["requests"]))
+        self.assertTrue(any(r["where"] == "slot" for m in busy for r in m["requests"]))
+        with self.svc.status_lock:
+            self.assertEqual(self.svc.live_reqs, {})
+        self.assertIsNone(self.engine.solo_request)
+        self.assertIsNone(self.engine.admit_live)
 
 
 class SlotRead(FakeEngineCase):

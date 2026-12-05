@@ -1198,6 +1198,8 @@ class StrataEngine:
         self.slot_used = [0.0] * self.batch
         self.slot_ctx = [0] * self.batch                # /metrics: each slot's own context, tokens and all
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        self.admit_live: dict | None = None             # /metrics: the slot_live row whose prompt the control lines read now
+        self.solo_request: str | None = None            # /metrics: the request id on the solo path (in no slot)
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -2458,6 +2460,7 @@ class StrataEngine:
                     if started is not None:
                         started()
                     phase = "solo"
+                    self.solo_request = getattr(cancel, "_strata_request_id", None)   # /metrics: on the solo path
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
                     def others():
@@ -2485,6 +2488,8 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
+                    if self.solo_request == getattr(cancel, "_strata_request_id", None):
+                        self.solo_request = None
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2591,7 +2596,11 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    # this admission's read figures start afresh (the engine-wide ones are another read's until its first
+                    # PP / RESUME line); while it reads, slots_view takes them live for this row (admit_live)
+                    self.progress, self.progress_ms, self.reused, self.prefill_tok_s_mean = None, 0, 0, None
                     self.slot_live[slot] = live
+                    self.admit_live = live
                     self.slot_ctx[slot] = len(prompt)   # the slot's own context, for the Monitor's KV figures
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
@@ -2670,8 +2679,18 @@ class StrataEngine:
                     break
                 self.ctl.release()
                 holding = False
+                if self.admit_live is live:
+                    self.admit_live = None
                 if not cont:
                     return
+                # /metrics: the admission read's own figures (its DONE), kept on the slot's row while it decodes
+                adm = self.last if isinstance(self.last, dict) else {}
+                read_n = adm.get("prompt_read")
+                if read_n is None and adm.get("prompt_tokens") is not None:
+                    read_n = adm["prompt_tokens"] - (adm.get("reused") or 0)
+                live.update(reused=adm.get("reused"),
+                            prefill_tok_s=round(read_n / (adm["prompt_ms"] / 1000), 1)
+                            if read_n and read_n > 0 and (adm.get("prompt_ms") or 0) > 0 else None)
                 # slot_read: a turn read in the slot itself has no admission token - the slot's first BT is the reply's first
                 adm_tok = len(out) > adm_from
                 live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
@@ -2744,6 +2763,11 @@ class StrataEngine:
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
+            rid = getattr(cancel, "_strata_request_id", None)   # /metrics: this request is no longer read or on the solo path
+            if rid is not None and self.solo_request == rid:
+                self.solo_request = None
+            if rid is not None and (self.admit_live or {}).get("request_id") == rid:
+                self.admit_live = None
             undrained = None                            # the line this request's exchange still owes, from an engine that runs
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
@@ -2956,6 +2980,11 @@ class StrataEngine:
                                         len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
                                         self.slot_used[b]))
 
+    def solo_requests(self) -> set:
+        """/metrics: the ids of the requests on the solo path now (in no slot): at most one."""
+        rid = getattr(self, "solo_request", None)
+        return {rid} if rid else set()
+
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
         now, view = time.time(), []
@@ -2966,11 +2995,21 @@ class StrataEngine:
                              "context_tokens": self.slot_ctx[b]})
                 continue
             ft = r.get("first_token")
-            view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
-                         "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
-                         "max_tokens": r.get("max_tokens"),
-                         "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
-                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+            row = {"slot": b, "state": r["state"], "request_id": r.get("request_id"), "prompt_tokens": r["prompt_tokens"],
+                   "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                   "max_tokens": r.get("max_tokens"),
+                   "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
+                   # a whole-request mean; Service.metrics() replaces it with the request's recent rate when it has one
+                   "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None,
+                   "reused": r.get("reused"), "prefill_tok_s": r.get("prefill_tok_s")}
+            if r["state"] == "reading" and r is getattr(self, "admit_live", None):
+                # the read on the control lines now: its figures live (note_progress copies them only after 0.5 s quiet)
+                progress = self.progress
+                if progress:
+                    row["prompt_read"] = progress[0]
+                row["reused"] = self.reused or 0
+                row["prefill_tok_s"] = self.prefill_tok_s_mean
+            view.append(row)
         return view
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
@@ -5960,12 +5999,54 @@ class Service:
         the hardware (with a minute of history per series)."""
         with self.status_lock:
             s = dict(self.status)
-            if self.live_reqs:                          # parallel requests: the newest one's status
-                s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
+            many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]
             hist = list(self.history)
             totals = dict(self.totals)
         now = time.time()
         progress = getattr(self.engine, "progress", None)
+        par = int(getattr(self.engine, "batch", 0) or 0)
+        slots = (self.engine.slots_view() if hasattr(self.engine, "slots_view") else []) if par else []
+        # parallel requests, each placed: in a slot, on the solo path, or waiting (for the control lines or a free slot).
+        # A waiting request is busy in live_reqs but reads nothing yet: live.waiting_slot counts it (not live.queued, which
+        # Prometheus adds to the engine's own waiting count), and it never makes the top-level state "reading"
+        rows, rep = [], None
+        if par and many:
+            slot_by_id = {x["request_id"]: x for x in slots if x.get("request_id")}
+            solo = self.engine.solo_requests() if hasattr(self.engine, "solo_requests") else set()
+            unplaced = hasattr(self.engine, "replica_view")     # a replica without slots does not say which request it runs
+            for st, rt in many:
+                rid, x = st.get("request_id"), None
+                x = slot_by_id.get(rid) if rid else None
+                if x is not None:
+                    where, rstate = "slot", x["state"]
+                elif rid in solo or unplaced:
+                    where, rstate = ("solo" if rid in solo else None), ("decoding" if st.get("first_token") else "reading")
+                else:
+                    where, rstate = "waiting", "waiting"
+                rate = round(self._rate_of(st, rt), 1) if rstate == "decoding" else None
+                if x is not None:                       # the slot row: its request's phase, and the same rate as the Speed card's sum
+                    x.update(phase=st.get("phase"), tool=st.get("tool"))
+                    if rate is not None:
+                        x["tok_s"] = rate
+                on_ctl = where == "solo" and rstate == "reading"
+                rows.append({"id": rid, "where": where, "slot": x["slot"] if x is not None else None, "state": rstate,
+                             "phase": st.get("phase") if rstate != "waiting" else None, "tool": st.get("tool"),
+                             "prompt_tokens": x["prompt_tokens"] if x is not None else st.get("prompt_tokens"),
+                             "prompt_read": x.get("prompt_read") if x is not None else (progress[0] if on_ctl and progress else None),
+                             "generated": st.get("generated"), "max_tokens": st.get("max_tokens"),
+                             "elapsed_s": round(now - st["started"], 1) if st.get("started") else None,
+                             "tok_s": rate,
+                             "reused": x.get("reused") if x is not None else
+                                       (int(getattr(self.engine, "reused", 0) or 0) if where == "solo" else None),
+                             "prefill_tok_s": x.get("prefill_tok_s") if x is not None else
+                                              (getattr(self.engine, "prefill_tok_s_mean", None) if where == "solo" else None)})
+            placed = [(r, st) for r, (st, _) in zip(rows, many) if r["state"] != "waiting"]
+            if placed:                                  # the top-level fields: the newest request that is running
+                rep = placed[-1][0]
+                s = {**s, **placed[-1][1], "queued": s.get("queued", 0)}
+            else:
+                s = {**s, "busy": False}
+        waiting_n = sum(1 for r in rows if r["state"] == "waiting")
         if s.get("busy") and s.get("first_token") is None:
             state = "reading"
         elif s.get("busy"):
@@ -5985,22 +6066,23 @@ class Service:
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
-        if state == "reading" and progress:
+        if rep is not None:                             # parallel: that request's own read figures, not the engine-wide last ones
+            live["reused"] = rep["reused"]
+            live["prefill_tok_s_mean"] = rep["prefill_tok_s"]
+            if state == "reading" and rep["prompt_read"] is not None:
+                live["prompt_read"], live["prompt_total"] = rep["prompt_read"], rep["prompt_tokens"]
+        elif state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
-        par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
-            with self.status_lock:
-                running = len(self.live_reqs)
-            slots = self.engine.slots_view() if hasattr(self.engine, "slots_view") else []
+            running = len(many)
             # the requests in flight that are not in a slot: the one alone on the solo path, or waiting their turn
             in_slots = sum(1 for x in slots if x["state"] != "idle")
             if PAR_COUNTERS:
                 live["par_counters"] = dict(self.par_counters)
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
+                        requests=rows, waiting_slot=waiting_n,
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
-            if running and state == "idle":
-                live["state"] = "generating"
         else:                                           # 5d45aee9f: always report slots; a non-batch engine is one slot
             live["slots"] = [{"slot": 0, "state": live["state"], "phase": live["phase"],
                               "prompt_tokens": live["prompt_tokens"], "prompt_read": live["prompt_read"],
@@ -6858,7 +6940,7 @@ class Service:
                             queued_counted = False
                             self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
-                        st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                        st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), request_id=request_id,
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
                         if par:
