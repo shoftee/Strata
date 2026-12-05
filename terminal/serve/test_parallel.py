@@ -1329,6 +1329,30 @@ class MonitorPlacement(FakeEngineCase):
         self.assertIsNone(self.engine.solo_request)
         self.assertIsNone(self.engine.admit_live)
 
+    def test_a_continued_request_keeps_its_own_reuse_on_the_slot_row(self):
+        """A request moved from the solo path into a slot is admitted as its prompt + what it generated, and that
+        admission's DONE counts all of it as reused.  The slot row must show the first read's reuse (3 with --reuse), the
+        figure its history row will get, not the continuation's; the same goes for a read that gave way (BYIELD)."""
+        self.start(2, slot_cache=True, reuse=True, more=("--readfield",))
+        res, seen = {}, []
+        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
+        long.start()
+        time.sleep(0.25)                                   # a few solo tokens first
+        short = threading.Thread(target=lambda: self.chat("short", max_tokens=200))
+        short.start()
+        while long.is_alive() or short.is_alive():
+            seen.extend(self.engine.slots_view())
+            time.sleep(0.01)
+        long.join(30); short.join(30)
+        kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
+        self.assertEqual(kinds[:2], ["GEN", "BGEN"], kinds)       # solo, then continued in a slot: the case under test
+        decoding = [s for s in seen if s["state"] == "decoding" and s["reused"] is not None]
+        self.assertTrue(decoding)
+        for s in decoding:
+            self.assertEqual(s["reused"], 3, s)
+        row = max(self.svc.history, key=lambda h: h["output_tokens"])
+        self.assertEqual(row["reused"], 3, row)
+
 
 class SlotRead(FakeEngineCase):
     """INFO slot_read=1: the engine reads a conversation's next turn in the slot that holds it.  The server asks for it

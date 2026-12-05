@@ -2684,7 +2684,15 @@ class StrataEngine:
                 if not cont:
                     return
                 # /metrics: the admission read's own figures (its DONE), kept on the slot's row while it decodes
+                # A read that gave way (BYIELD) came in legs: each later leg's DONE counts the earlier legs' own read as
+                # reused, so total them as the history row does (prefill_leg_stats); a solo leg's reuse (reused0) wins.
                 adm = self.last if isinstance(self.last, dict) else {}
+                if yielded_legs and adm:
+                    adm = prefill_leg_stats(yielded_legs, adm, len(ids))
+                if reused0 is not None:
+                    adm = {**adm, "reused": reused0}
+                if carry and adm:                       # promoted from the solo path: that leg read the prompt
+                    adm = add_carry(carry, adm)
                 read_n = adm.get("prompt_read")
                 if read_n is None and adm.get("prompt_tokens") is not None:
                     read_n = adm["prompt_tokens"] - (adm.get("reused") or 0)
