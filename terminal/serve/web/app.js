@@ -85,7 +85,7 @@ function showTab(name) {
   if (tab === "chat") $("input").focus();
   if (tab === "monitor") loadMcp();
   if (tab === "about") loadConfig();
-  if (lastMetrics) render(lastMetrics);
+  if (lastMetrics()) render(lastMetrics());
 }
 for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
@@ -204,62 +204,30 @@ function setMetric(key, value, unit, sub, why) {
   $(`ms-${key}`).title = why || "";
 }
 
-let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
-let metricsEpoch = 0;
-// After Load or Unload returns, a poll that started earlier can still say the opposite. Hold the POST's state until a later
-// poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
-let metricsHold = null;
 let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps (issue #35)
 // What the Monitor remembers from one poll to the next, all of it: the multi-slot view's hold (monitorModel's multiUntil), the
 // Speed card's min/max window (speedStep) and the power and temperature averages (hwStep). Each is the previous answer of its
 // step function in monitor-model.js, handed back to the next call.
 const monitorState = {multiUntil: 0, speed: null, hw: null};
-function metricsAgree(live, state) {
-  const s = (live && live.state) || "";
-  if (state === "unloaded") return s === "unloaded";
-  return s !== "" && s !== "unloaded";
-}
 // #7063: the 401 messages say where the key comes from, in one more sentence
 const keyFrom = () => tr("toast.keyFrom", "That is the key the server was started with: --api-key, STRATA_API_KEY, the run config's api_key, or the sk-strata- key that strata launch made when sharing beyond this computer.");
-// A hidden tab polls nothing: the loop stops at its next turn and the page polls again the moment it is shown (the Monitor's
-// averages already leave out the gap: sampleHw weighs at most HW_GAP_S between polls).
-let pollWaiting = false;
-function nextPoll() {
-  if (document.hidden) pollWaiting = true;
-  else setTimeout(poll, 1000);
-}
-function onVisible() {
-  if (document.hidden || !pollWaiting) return;   // still hidden, or the loop never stopped (its timer is still set)
-  pollWaiting = false;
-  poll();
-}
-document.addEventListener("visibilitychange", onVisible);
-async function poll() {
-  const epoch = ++metricsEpoch;
-  try {
-    const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
-    if (r.status === 401) {
-      setPill("error", tr("pill.keyNeeded", "API key needed"));
-      if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + keyFrom(), 12000); }
-    } else if (r.ok) {
-      const m = await r.json();
-      if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
-        nextPoll();
-        return;
-      }
-      if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
-      lastMetrics = m;
-      metricsFailures = 0;
-      render(lastMetrics);
-    } else {
-      throw new Error(`HTTP ${r.status}`);
-    }
-  } catch (e) {
-    if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
-  }
-  if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
-  nextPoll();
-}
+// The /metrics poll (web/poller.js): once a second while the tab is shown, nothing while it is hidden (the Monitor's averages
+// already leave out the gap: hwStep weighs at most HW_GAP_S between polls), and the Load / Unload hold. lastMetrics() is the
+// newest sample.
+const poller = StrataPoller.createPoller({
+  fetchMetrics: () => fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()}),
+  render: (m) => render(m),
+  keyNeeded(first) {
+    setPill("error", tr("pill.keyNeeded", "API key needed"));
+    if (first) toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + keyFrom(), 12000);
+  },
+  unreachable: () => setPill("error", tr("pill.unreachable", "Server not reachable")),
+  turn(n) { if (tab === "monitor" && n % 10 === 0) loadMcp(); },     // server states change rarely: every 10 s
+  hidden: () => document.hidden,
+  later: (fn) => setTimeout(fn, 1000),
+});
+const lastMetrics = poller.latest;
+document.addEventListener("visibilitychange", poller.shown);
 
 const pillHtml = (state, text) =>
   `<span class="st-pill" data-state="${state === "error" ? "queued" : state}"><span class="st-pill__dot"></span><span class="st-pill__text">${esc(text)}</span></span>`;
@@ -297,7 +265,7 @@ function imageLive(live, page) {
   if (state === "reading" || state === "generating") return false;
   return page.imageBusy;
 }
-function paintLive() { if (lastMetrics) render(lastMetrics); }
+function paintLive() { if (lastMetrics()) render(lastMetrics()); }
 // the Monitor's view model and its helpers (web/monitor-model.js); queuedOf: the requests waiting their turn, for the
 // engine (queued) and, with --parallel, for the control lines or a free slot (waiting_slot)
 const {monitorModel, contextParts, queuedOf, speedStep, hwStep} = StrataMonitor;
@@ -330,7 +298,7 @@ function modelButton(live, page) {
 }
 $("unload-btn").onclick = async () => {
   if (modelOp) return;
-  const live = (lastMetrics && lastMetrics.live) || {};
+  const live = (lastMetrics() || {}).live || {};
   const loading = live.state === "unloaded";
   const busyCopy = (sample, stillLoading) => stillLoading
     ? (imageLive(sample, pageState()) ? tr("model.imageLoadingDot", "An image is already loading the model.") : tr("model.replyLoadingDot", "A reply is already loading the model."))
@@ -346,22 +314,17 @@ $("unload-btn").onclick = async () => {
     modelButton(live, pageState());
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  const now = (lastMetrics && lastMetrics.live) || {};
+  const now = (lastMetrics() || {}).live || {};
   const loadingNow = loading;
   if (loadingNow ? pageBusy(pageState()) : turnBlocksUnload(now, pageState())) {
     modelOp = null;
-    if (lastMetrics) render(lastMetrics); else modelButton(now, pageState());
+    if (lastMetrics()) render(lastMetrics()); else modelButton(now, pageState());
     toast("warn", tr("model.busy", "Model is busy"), busyCopy(now, loadingNow));
     return;
   }
   modelOp = loadingNow ? "load" : "unload";
   modelButton(now, pageState());
   if (loadingNow) toast("info", tr("model.loadingToast", "Loading the model"), tr("model.fewMinutes", "This can take a few minutes."));
-  const remember = (state) => {
-    if (!lastMetrics) lastMetrics = {};
-    lastMetrics.live = Object.assign({}, lastMetrics.live, {state, queued: 0, waiting_slot: 0});
-    metricsHold = {state, after: metricsEpoch};
-  };
   try {
     const r = await fetch(loadingNow ? "load" : "unload", {method: "POST", headers: headers(true), body: "{}"});
     let body = {};
@@ -372,23 +335,23 @@ $("unload-btn").onclick = async () => {
     const failTitle = loadingNow ? tr("model.loadFailed", "Load failed") : tr("model.unloadFailed", "Unload failed");
     if (loadingNow) {
       if (r.ok && status === "loaded") {
-        remember("idle");
+        poller.hold("idle");
         toast("success", tr("model.loaded", "Model loaded"), tr("model.gpuInUse", "The GPU is in use."));
       } else {
         toast("error", failTitle, msg);
       }
     } else if (status === "unloaded" || status === "not loaded") {
-      remember("unloaded");
+      poller.hold("unloaded");
       toast(status === "unloaded" ? "success" : "info",
             status === "unloaded" ? tr("model.unloaded", "Model unloaded") : tr("model.alreadyUnloaded", "Already unloaded"),
             tr("model.gpuFree", "The GPU is free. Load, or the next message, brings it back."));
     } else if (r.status === 409 || status === "busy") {
-      let sample = (lastMetrics && lastMetrics.live) || {};
+      let sample = (lastMetrics() || {}).live || {};
       try {
         const mr = await fetch("metrics", {headers: headers()});
         if (mr.ok) {
           const m = await mr.json();
-          if (m && m.live) { sample = m.live; lastMetrics = m; }
+          if (m && m.live) { sample = m.live; poller.take(m); }
         }
       } catch (e) { /* the 409 body has no phase */ }
       toast("warn", tr("model.busy", "Model is busy"), imageLive(sample, pageState())
@@ -402,7 +365,7 @@ $("unload-btn").onclick = async () => {
     toast("error", loadingNow ? tr("model.loadFailed", "Load failed") : tr("model.unloadFailed", "Unload failed"), tr("model.noAnswer", "The server did not answer."));
   } finally {
     modelOp = null;
-    if (lastMetrics) render(lastMetrics); else modelButton({}, pageState());
+    if (lastMetrics()) render(lastMetrics()); else modelButton({}, pageState());
   }
 };
 
@@ -941,7 +904,7 @@ document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-copy]");
   if (b) copyText(b.dataset.copy, b);
 });
-$("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics) render(lastMetrics); });
+$("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics()) render(lastMetrics()); });
 
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
 // Tools from the MCP servers in the run config: the chat offers them to the model (opt-in per request,
@@ -1869,7 +1832,7 @@ async function saveShared(on, s) {
 }
 // the engine was started with the experimental-speed-projection control vector (INFO cvec=...)
 function projectionLoaded() {
-  const c = lastMetrics && lastMetrics.engine ? lastMetrics.engine.cvec : 0;
+  const m = lastMetrics(), c = m && m.engine ? m.engine.cvec : 0;
   return !!c && c !== "0";
 }
 function outputs() {
@@ -1943,7 +1906,7 @@ function showLanguage() {
   outputs();
   renderChat();
   setBusy(!!busy);
-  if (lastMetrics) render(lastMetrics);
+  if (lastMetrics()) render(lastMetrics());
 }
 $("lang").onchange = async () => {
   store.set("lang", $("lang").value);
@@ -1971,7 +1934,7 @@ async function start() {
   loadHealth().then(loadMcp);
   showTab(location.hash.slice(1) || "chat");
   if (startQuestion && tab === "chat") $("input").focus();
-  poll();
+  poller.start();
   requestAnimationFrame(fitHeader);
 }
 start();
