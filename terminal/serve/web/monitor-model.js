@@ -164,19 +164,86 @@
     };
   }
 
-  /* live: /metrics' live block. ui: {modelOp: "load" | "unload" | null, localTurn: a chat turn of this page is waiting on
-     the engine, imageBusy: an image request of this page is, multi: the multi-slot view is wanted (running >= 2, held
-     briefly by the caller so a turn boundary does not flicker), last: the newest finished request, totals: the server's
-     run totals}. */
+  // the multi-slot view stays up this long after running drops below 2, so a request ending and the next starting does
+  // not flicker it back to the single view
+  const MULTI_HOLD_MS = 2000;
+
+  // The Speed card's min and max (#4968, from PR #4968 by noahark): the slowest and the fastest of the newest SPEED_KEPT
+  // requests, the same window the server keeps (GET /metrics?requests=all, newest last in its deque of 500). Every polled
+  // request goes into the window and the oldest past SPEED_KEPT drop out, so an extreme the server has let go of is gone here
+  // too. A new totals window (a server restart) starts afresh, and asks for one full pull (pullAll).
+  const SPEED_KEPT = 500;
+  function keepNewest(map, cap) {
+    if (map.size <= cap) return map;
+    const rows = [...map.values()].sort((a, b) => (a.time || 0) - (b.time || 0));
+    return new Map(rows.slice(-cap).map((r) => [r.id, r]));
+  }
+  const prefillOf = (r) => (r.prompt_ms > 0 && r.prompt_tokens != null && r.prompt_tokens - (r.reused || 0) > 0
+                            ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null);
+  function speedRange(rows) {
+    const out = {};
+    for (const [key, get] of [["decode", (r) => r.decode_tok_s], ["prefill", prefillOf]]) {
+      const v = rows.map(get).filter((x) => x != null && x > 0);
+      out[key] = v.length ? {min: Math.min(...v), max: Math.max(...v), n: v.length} : null;
+    }
+    return out;
+  }
+  // state: the previous answer (null at first); since: the totals window's start. Answers {rows, since, pullAll, range}.
+  function speedStep(state, requests, since) {
+    const fresh = !state || state.since !== since;
+    const rows = new Map(fresh ? [] : state.rows);
+    for (const r of requests || []) if (r.id != null) rows.set(r.id, r);
+    const kept = keepNewest(rows, SPEED_KEPT);
+    return {rows: kept, since, pullAll: fresh, range: speedRange([...kept.values()])};
+  }
+
+  // Power and temperature averages (#4968): a sample is taken at each poll while the server is working (queued, reading or
+  // generating; idle time is left out) and weighs the seconds since the poll before it, at most HW_GAP_S, so a page that polled
+  // less often (a background tab, another tab of this page) neither drops that time nor lets one sample stand for minutes. A
+  // new totals window or another model (key) starts the averages afresh. They cover what this page has watched.
+  const HW_GAP_S = 2;
+  function hwAverages(samples) {
+    let secs = 0, pw = 0, ps = 0;
+    const cols = samples.reduce((n, s) => Math.max(n, s.t.length), 0), tw = Array(cols).fill(0), ts = Array(cols).fill(0);
+    for (const s of samples) {
+      secs += s.w;
+      if (s.p != null) { pw += s.w; ps += s.w * s.p; }
+      s.t.forEach((x, c) => { if (x != null) { tw[c] += s.w; ts[c] += s.w * x; } });
+    }
+    return {seconds: secs, power: pw ? ps / pw : null, temps: tw.map((w, c) => (w ? ts[c] / w : null))};
+  }
+  function hwSample(win, last, now, hw, working) {
+    const w = last == null ? 1 : Math.min(Math.max(now - last, 0), HW_GAP_S);
+    if (!working || !w) return win;
+    const g = [...(hw.gpus || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
+    if (!g.length && hw.gpu_power == null) return win;
+    win.push({w, t: g.map((x) => x.temp), p: hw.gpu_power, names: g.map((x) => x.name)});
+    return win.length > 21600 ? win.slice(-18000) : win;
+  }
+  // state: the previous answer (null at first); now in seconds. Answers {win, key, last, avg, names}. The samples array is
+  // carried over and appended to (hours of samples are not copied every second): pass each answer only to the next step.
+  function hwStep(state, hw, working, key, now) {
+    const s = state && state.key === key ? state : {win: [], key, last: null};
+    const win = hwSample(s.win, s.last, now, hw || {}, working);
+    return {win, key, last: now, avg: hwAverages(win), names: win.length ? win[win.length - 1].names : []};
+  }
+
+  /* live: /metrics' live block. ui: the page's state (app.js pageState(): modelOp "load" | "unload" | null, localTurn: a
+     chat turn of this page is waiting on the engine, imageBusy: an image request of this page is), last: the newest
+     finished request, totals: the server's run totals, now: the clock in ms, multiUntil: the previous answer's multiUntil
+     (the hold). The answer's multiUntil goes into the next call. */
   function monitorModel(live, ui) {
     live = live || {};
     ui = ui || {};
+    const now = ui.now || 0, several = (live.running || 0) >= 2;
+    const multiUntil = several ? now + MULTI_HOLD_MS : (ui.multiUntil || 0);
+    const multi = several || now < multiUntil;
     const imageNow = live.phase === "generating an image" ||
       (live.state !== "reading" && live.state !== "generating" && !!ui.imageBusy);
     // the engine is (re)starting for this page: a Load, an image, or a local turn while metrics still say "unloaded"
     const starting = ui.modelOp === "load" || imageNow || (!!ui.localTurn && live.state === "unloaded");
     // every view switches together: pills, the state card and the context card show one request or every slot
-    const view = ui.multi && !ui.modelOp && !starting ? "multi" : "single";
+    const view = multi && !ui.modelOp && !starting ? "multi" : "single";
     const rows = view === "multi" ? slotRows(live) : [];
     const on = !ui.modelOp && queuedOf(live) > 0 ? "queued" : live.state;
     // the badges: the model's state and the queue; with several slots each busy row lights its own (the engine's
@@ -186,7 +253,7 @@
     if (starting) lit.delete("unloaded");
     const pillList = pills(live, ui, view, rows, imageNow);
     return {
-      view, on, starting,
+      view, on, starting, multiUntil,
       badges: [...lit].filter(Boolean),
       pills: pillList,
       // the header refits when the pills' words change; the multi view's rates change every poll, so it refits once
@@ -198,7 +265,8 @@
     };
   }
 
-  const api = {monitorModel, contextParts, slotRows, slotParts, queuedOf};
+  const api = {monitorModel, contextParts, slotRows, slotParts, queuedOf, speedStep, speedRange, keepNewest, hwStep, hwAverages,
+               SPEED_KEPT, HW_GAP_S, MULTI_HOLD_MS};
   root.StrataMonitor = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

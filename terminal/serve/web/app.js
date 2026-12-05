@@ -210,10 +210,10 @@ let metricsEpoch = 0;
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
 let metricsHold = null;
 let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps (issue #35)
-// keep the multi-slot view (the header pills and the monitor's slot rows) briefly after running drops below 2, so a
-// request ending and the next starting does not flicker the view back to single
-const MULTI_HOLD_MS = 2000;
-let lastMultiAt = 0;
+// What the Monitor remembers from one poll to the next, all of it: the multi-slot view's hold (monitorModel's multiUntil), the
+// Speed card's min/max window (speedStep) and the power and temperature averages (hwStep). Each is the previous answer of its
+// step function in monitor-model.js, handed back to the next call.
+const monitorState = {multiUntil: 0, speed: null, hw: null};
 function metricsAgree(live, state) {
   const s = (live && live.state) || "";
   if (state === "unloaded") return s === "unloaded";
@@ -285,43 +285,47 @@ window.addEventListener("resize", fitHeader);
 // modelOp covers the button's own POST, which returns before the next poll can agree.
 let modelOp = null;
 let imageBusy = false;
-function pageBusy() { return busy != null || imageBusy; }
+// The page's own state that the header and the Monitor draw from, read once and passed down: below render() nothing reads
+// these globals itself. localTurn: a chat turn of this page is under way (busy); reqShowAll: the request table's toggle.
+function pageState() { return {tab, modelOp, imageBusy, localTurn: busy != null, reqShowAll}; }
+function pageBusy(page) { return page.localTurn || page.imageBusy; }
 // "generating an image" is the job a refresh can see. imageBusy is this page's POST before that phase is published. A chat
 // phase already on the metrics wins, because Stop still stops that reply.
-function imageLive(live) {
+function imageLive(live, page) {
   if (live && live.phase === "generating an image") return true;
   const state = live && live.state;
   if (state === "reading" || state === "generating") return false;
-  return imageBusy;
+  return page.imageBusy;
 }
 function paintLive() { if (lastMetrics) render(lastMetrics); }
 // the Monitor's view model and its helpers (web/monitor-model.js); queuedOf: the requests waiting their turn, for the
 // engine (queued) and, with --parallel, for the control lines or a free slot (waiting_slot)
-const {monitorModel, contextParts, queuedOf} = StrataMonitor;
-function turnBlocksUnload(live) {
+const {monitorModel, contextParts, queuedOf, speedStep, hwStep} = StrataMonitor;
+function turnBlocksUnload(live, page) {
   const state = (live && live.state) || "";
-  return pageBusy() || state === "reading" || state === "generating" || queuedOf(live) > 0;
+  return pageBusy(page) || state === "reading" || state === "generating" || queuedOf(live) > 0;
 }
 function setModelButton(text, title, disabled) {
   const btn = $("unload-btn");
   btn.textContent = text; btn.title = title; btn.disabled = disabled;
   fitHeader();
 }
-function modelButton(live) {
+function modelButton(live, page) {
+  const {modelOp} = page;
   if (modelOp === "load") return setModelButton(tr("model.loading", "Loading…"), tr("model.loadingTitle", "The model is loading"), true);
   if (modelOp === "unload") return setModelButton(tr("model.unloading", "Unloading…"), tr("model.unloadingTitle", "The model is unloading"), true);
   const state = (live && live.state) || "";
   const metricsBusy = state === "reading" || state === "generating" || queuedOf(live) > 0;
-  const imageNow = imageLive(live);
+  const imageNow = imageLive(live, page);
   const unload = tr("model.unload", "Unload");
   if (state === "unloaded") {
     if (imageNow) return setModelButton(tr("model.loading", "Loading…"), tr("model.imageLoading", "An image is already loading the model"), true);
-    if (pageBusy()) return setModelButton(tr("model.loading", "Loading…"), tr("model.replyLoading", "A reply is already loading the model"), true);
+    if (pageBusy(page)) return setModelButton(tr("model.loading", "Loading…"), tr("model.replyLoading", "A reply is already loading the model"), true);
     return setModelButton(tr("model.load", "Load"), tr("model.loadTitle", "Load the model now. A message also loads it."), false);
   }
   if (imageNow) return setModelButton(unload, tr("model.imageBusy", "An image is generating. It finishes on its own."), true);
   if (!state) return setModelButton("…", tr("model.waiting", "Waiting for the server"), true);
-  if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
+  if (metricsBusy || pageBusy(page)) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
   return setModelButton(unload, tr("model.unloadTitle", "Unload the model and free the GPU"), false);
 }
 $("unload-btn").onclick = async () => {
@@ -329,9 +333,9 @@ $("unload-btn").onclick = async () => {
   const live = (lastMetrics && lastMetrics.live) || {};
   const loading = live.state === "unloaded";
   const busyCopy = (sample, stillLoading) => stillLoading
-    ? (imageLive(sample) ? tr("model.imageLoadingDot", "An image is already loading the model.") : tr("model.replyLoadingDot", "A reply is already loading the model."))
-    : (imageLive(sample) ? tr("model.imageBusy", "An image is generating. It finishes on its own.") : tr("model.stopFirstDot", "Stop the reply, then unload."));
-  if (loading ? pageBusy() : turnBlocksUnload(live)) {
+    ? (imageLive(sample, pageState()) ? tr("model.imageLoadingDot", "An image is already loading the model.") : tr("model.replyLoadingDot", "A reply is already loading the model."))
+    : (imageLive(sample, pageState()) ? tr("model.imageBusy", "An image is generating. It finishes on its own.") : tr("model.stopFirstDot", "Stop the reply, then unload."));
+  if (loading ? pageBusy(pageState()) : turnBlocksUnload(live, pageState())) {
     toast("warn", tr("model.busy", "Model is busy"), busyCopy(live, loading));
     return;
   }
@@ -339,19 +343,19 @@ $("unload-btn").onclick = async () => {
   // confirm() blocks the poll. Yield so a sample that arrived during the dialog is applied. A confirmed Unload stays an unload.
   if (!loading) {
     modelOp = "unload";
-    modelButton(live);
+    modelButton(live, pageState());
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   const now = (lastMetrics && lastMetrics.live) || {};
   const loadingNow = loading;
-  if (loadingNow ? pageBusy() : turnBlocksUnload(now)) {
+  if (loadingNow ? pageBusy(pageState()) : turnBlocksUnload(now, pageState())) {
     modelOp = null;
-    if (lastMetrics) render(lastMetrics); else modelButton(now);
+    if (lastMetrics) render(lastMetrics); else modelButton(now, pageState());
     toast("warn", tr("model.busy", "Model is busy"), busyCopy(now, loadingNow));
     return;
   }
   modelOp = loadingNow ? "load" : "unload";
-  modelButton(now);
+  modelButton(now, pageState());
   if (loadingNow) toast("info", tr("model.loadingToast", "Loading the model"), tr("model.fewMinutes", "This can take a few minutes."));
   const remember = (state) => {
     if (!lastMetrics) lastMetrics = {};
@@ -387,7 +391,7 @@ $("unload-btn").onclick = async () => {
           if (m && m.live) { sample = m.live; lastMetrics = m; }
         }
       } catch (e) { /* the 409 body has no phase */ }
-      toast("warn", tr("model.busy", "Model is busy"), imageLive(sample)
+      toast("warn", tr("model.busy", "Model is busy"), imageLive(sample, pageState())
         ? tr("model.imageBusy", "An image is generating. It finishes on its own.") : tr("model.stopFirstDot", "Stop the reply, then unload."));
     } else if (status === "unsupported") {
       toast("error", tr("model.unsupported", "Unload is not available"), "");
@@ -398,24 +402,21 @@ $("unload-btn").onclick = async () => {
     toast("error", loadingNow ? tr("model.loadFailed", "Load failed") : tr("model.unloadFailed", "Unload failed"), tr("model.noAnswer", "The server did not answer."));
   } finally {
     modelOp = null;
-    if (lastMetrics) render(lastMetrics); else modelButton({});
+    if (lastMetrics) render(lastMetrics); else modelButton({}, pageState());
   }
 };
 
 function render(m) {
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {};
   const last = (m.requests || [])[0];
-  // the multi-slot view (pills, slot rows, one context bar each) while two or more requests run, held briefly after running
-  // drops below 2 so a turn boundary does not flicker it back to single
-  const nowMs = Date.now();
-  if ((live.running || 0) >= 2) lastMultiAt = nowMs;
-  const model = monitorModel(live, {modelOp, localTurn: busy != null, imageBusy, last, totals: m.totals,
-                                    multi: (live.running || 0) >= 2 || nowMs - lastMultiAt < MULTI_HOLD_MS});
+  const page = pageState();
+  const model = monitorModel(live, {...page, last, totals: m.totals, now: Date.now(), multiUntil: monitorState.multiUntil});
+  monitorState.multiUntil = model.multiUntil;
   setPills(model.pills, model.pillsKey);
-  modelButton(live);
-  if (tab === "monitor") renderMonitor(model, m);
-  if (tab === "monitor") renderConvCache(m.conversation_cache);
-  if (tab === "about") renderAbout(eng, hw, st);
+  modelButton(live, page);
+  if (page.tab === "monitor") renderMonitor(model, m, page);
+  if (page.tab === "monitor") renderConvCache(m.conversation_cache);
+  if (page.tab === "about") renderAbout(eng, hw, st);
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -667,74 +668,27 @@ function pcieLink(hw) {
   return { gen: hw.gpu_pcie_gen_max || hw.gpu_pcie_gen || null, cur: hw.gpu_pcie_gen || null, width: hw.gpu_pcie_width || null, card: null };
 }
 
-// The Speed card's min and max (#4968, from PR #4968 by noahark): the slowest and the fastest of the newest SPEED_KEPT requests, the same
-// window the server keeps (GET /metrics?requests=all, newest last in its deque of 500). The page adds every polled request to its own
-// map and drops the oldest past SPEED_KEPT, so an extreme the server has let go of is gone here too. A new totals window (a server
-// restart) starts the map afresh from one full pull.
-const SPEED_KEPT = 500;
-let speedWin = new Map(), speedWinSince = null;
-function keepNewest(map, cap) {
-  if (map.size <= cap) return map;
-  const rows = [...map.values()].sort((a, b) => (a.time || 0) - (b.time || 0));
-  return new Map(rows.slice(-cap).map((r) => [r.id, r]));
-}
-const prefillOf = (r) => (r.prompt_ms > 0 && r.prompt_tokens != null && r.prompt_tokens - (r.reused || 0) > 0
-                          ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null);
-function speedRange(rows) {
-  const out = {};
-  for (const [key, get] of [["decode", (r) => r.decode_tok_s], ["prefill", prefillOf]]) {
-    const v = rows.map(get).filter((x) => x != null && x > 0);
-    out[key] = v.length ? {min: Math.min(...v), max: Math.max(...v), n: v.length} : null;
-  }
-  return out;
-}
-async function pullSpeedWindow() {
+// The Speed card's min and max and the power and temperature averages: speedStep() and hwStep() in monitor-model.js keep the
+// windows (monitorState.speed / .hw); these draw them. A new totals window asks for one full pull to fill the min/max window.
+async function pullSpeedWindow(since) {
   try {
     const r = await fetch("metrics?requests=all", {headers: headers()});
-    if (r.ok) for (const q of ((await r.json()).requests || [])) if (q.id != null) speedWin.set(q.id, q);
-    speedWin = keepNewest(speedWin, SPEED_KEPT);
-    fillSpeedRange();
+    if (!r.ok || !monitorState.speed || monitorState.speed.since !== since) return;   // a newer window started meanwhile
+    monitorState.speed = speedStep(monitorState.speed, (await r.json()).requests, since);
+    fillSpeedRange(monitorState.speed.range);
   } catch { /* the window stays as it is; the next polls add to it */ }
 }
-function fillSpeedRange() {
-  const range = speedRange([...speedWin.values()]);
+function fillSpeedRange(range) {
   for (const [id, key, d] of [["sr-speed", "decode", 1], ["sr-prefill", "prefill", 0]]) {
     const r = range[key], el = $(id);
     el.textContent = r ? `min ${fmt(r.min, d)} · max ${fmt(r.max, d)}` : "";
     el.title = r ? `The slowest and the fastest of the last ${fmt(r.n)} requests. The server keeps up to 500.` : "";
   }
 }
-// Power and temperature averages (#4968): a sample is taken at each poll while the server is working (queued, reading or generating;
-// idle time is left out) and weighs the seconds since the poll before it, at most HW_GAP_S, so a page that polled less often (a
-// background tab, another tab of this page) neither drops that time nor lets one sample stand for minutes. A new totals window or
-// another model starts the averages afresh. They cover what this page has watched, and their tooltip says how long that was.
-const HW_GAP_S = 2;
-let hwWin = [], hwKey = null, hwLast = null;
-function hwAverages(samples) {
-  let secs = 0, pw = 0, ps = 0;
-  const cols = samples.reduce((n, s) => Math.max(n, s.t.length), 0), tw = Array(cols).fill(0), ts = Array(cols).fill(0);
-  for (const s of samples) {
-    secs += s.w;
-    if (s.p != null) { pw += s.w; ps += s.w * s.p; }
-    s.t.forEach((x, c) => { if (x != null) { tw[c] += s.w; ts[c] += s.w * x; } });
-  }
-  return {seconds: secs, power: pw ? ps / pw : null, temps: tw.map((w, c) => (w ? ts[c] / w : null))};
-}
-function hwSample(win, last, now, hw, working) {
-  const w = last == null ? 1 : Math.min(Math.max(now - last, 0), HW_GAP_S);
-  if (!working || !w) return win;
-  const g = [...(hw.gpus || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
-  if (!g.length && hw.gpu_power == null) return win;
-  win.push({w, t: g.map((x) => x.temp), p: hw.gpu_power, names: g.map((x) => x.name)});
-  return win.length > 21600 ? win.slice(-18000) : win;
-}
 const spanText = (s) => (s < 90 ? `${fmt(s)} s` : s < 5400 ? `${fmt(s / 60)} min` : `${fmt(s / 3600, 1)} h`);
-function sampleHw(hw, working, key) {
-  const now = Date.now() / 1000;
-  if (hwKey !== key) { hwWin = []; hwKey = key; hwLast = null; }
-  hwWin = hwSample(hwWin, hwLast, now, hw, working);
-  hwLast = now;
-  const avg = hwAverages(hwWin), span = spanText(avg.seconds);
+// hwState: hwStep()'s answer for this poll
+function fillHwAverages(hwState) {
+  const {avg, names} = hwState, span = spanText(avg.seconds);
   const pe = $("sr-power");
   if (pe) {
     pe.textContent = avg.power != null ? `avg ${fmt(avg.power)} W` : "";
@@ -744,7 +698,6 @@ function sampleHw(hw, working, key) {
   if (te) {
     const any = avg.temps.some((x) => x != null);
     te.textContent = any ? `avg ${avg.temps.map((x) => (x == null ? "–" : fmt(x))).join(" / ")}` : "";
-    const names = hwWin.length ? hwWin[hwWin.length - 1].names : [];
     const detail = avg.temps.map((x, i) => (x == null || !names[i] ? null : `${names[i]}: ${fmt(x)} °C`)).filter(Boolean).join(" · ");
     te.title = any ? `${detail ? detail + "\n" : ""}Average temperature of each card while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
   }
@@ -779,7 +732,7 @@ function renderContext(live, eng, last, on) {
   $("ctx-note").hidden = !c.queued;
 }
 // model: monitorModel()'s answer for this poll (the state, pills, badges, slot rows, Speed and Prefill); m: the whole /metrics
-function renderMonitor(model, m) {
+function renderMonitor(model, m, page) {
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
   const requests = m.requests || [], totals = m.totals, mem = m.memory, last = requests[0];
   let kept = m.requests_kept;
@@ -803,10 +756,9 @@ function renderMonitor(model, m) {
   setMetric("prefill", model.prefill.value, "t/s", model.prefill.label);
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
-  if (speedWinSince !== (totals && totals.since)) { speedWin = new Map(); speedWinSince = totals && totals.since; pullSpeedWindow(); }
-  for (const r of requests) if (r.id != null) speedWin.set(r.id, r);
-  speedWin = keepNewest(speedWin, SPEED_KEPT);
-  fillSpeedRange();
+  monitorState.speed = speedStep(monitorState.speed, requests, totals && totals.since);
+  if (monitorState.speed.pullAll) pullSpeedWindow(monitorState.speed.since);
+  fillSpeedRange(monitorState.speed.range);
   // a model split across several cards (issue #112): the cards show their total / mean / hottest, and each card's own
   const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index} ${f(g)}`).join(" · ");
   const multi = (hw.gpus || []).length > 1;
@@ -866,7 +818,9 @@ function renderMonitor(model, m) {
   }
   spark("sp-disk", h.disk_read_mb);
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
-  sampleHw(hw, !!live.state && live.state !== "idle" && live.state !== "unloaded", `${totals && totals.since}|${eng.model || ""}`);
+  monitorState.hw = hwStep(monitorState.hw, hw, !!live.state && live.state !== "idle" && live.state !== "unloaded",
+                           `${totals && totals.since}|${eng.model || ""}`, Date.now() / 1000);
+  fillHwAverages(monitorState.hw);
 
   // the model card (#4968, from PR #4968 by noahark): which model this is (the name appears nowhere else on this tab) and the averages of
   // the server's own totals since it started. Tooltips are plain title= text, like the rest of this tab.
@@ -921,7 +875,7 @@ function renderMonitor(model, m) {
     const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
                    disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
                    timeout: ["st-badge--queued", "Timeout"]};
-    body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
+    body.innerHTML = requests.slice(0, page.reqShowAll ? requests.length : 12).map((r) => {
       const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
       const proj = r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
@@ -939,8 +893,8 @@ function renderMonitor(model, m) {
   const all = $("req-all");
   kept = kept == null ? requests.length : kept;
   all.hidden = kept <= 12;
-  all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
-  $("req-wrap").classList.toggle("all", reqShowAll);
+  all.textContent = page.reqShowAll ? "Show fewer" : `Show all (${kept})`;
+  $("req-wrap").classList.toggle("all", page.reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
 }
 

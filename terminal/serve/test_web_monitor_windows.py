@@ -2,7 +2,7 @@
 The min and max cover the newest 500 requests, as many as the server keeps, so an extreme the server has let go of is gone from the
 page too; the averages weigh each poll by the seconds since the one before it (at most 2), leave idle time out, keep a missing sensor
 out of its own average and start afresh with a new totals window or another model. Tooltips are plain English title= text (the tab is
-English-only): no tooltip box of the page's own and no catalog keys. Runs app.js's own functions under node with stand-ins.
+English-only): no tooltip box of the page's own and no catalog keys. Runs monitor-model.js's speedStep() / hwStep() (required as is) and app.js's own drawing of them under node with stand-ins.
 
     python -m pytest serve/test_web_monitor_windows.py
 """
@@ -35,21 +35,29 @@ def run(script: str):
 class MonitorWindows(unittest.TestCase):
     def setUp(self):
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        self.code = ("const els = {}; const $ = (id) => (els[id] ||= {id, textContent: '', title: ''});\n"
+        self.code = (f"require({json.dumps(str(WEB / 'i18n.js'))});\n"
+                     f"const {{speedStep, speedRange, hwStep, hwAverages, SPEED_KEPT}} = require({json.dumps(str(WEB / 'monitor-model.js'))});\n"
+                     "const els = {}; const $ = (id) => (els[id] ||= {id, textContent: '', title: ''});\n"
                      "const fmt = (n, d = 0) => (n == null ? '–' : Number(n).toFixed(d));\n"
-                     + block(app, "const SPEED_KEPT", "async function pullSpeedWindow")
                      + block(app, "function fillSpeedRange", "\n}\n") + "\n}\n"
-                     + block(app, "const HW_GAP_S", "\nfunction renderMonitor("))
+                     + block(app, "const spanText", "\nfunction renderMonitor(")
+                     # the page's poll step: hwStep's answer goes back in next time, then drawn
+                     + "\nlet hwState = null;\n"
+                       "function sampleHw(hw, working, key, now) { hwState = hwStep(hwState, hw, working, key, now); fillHwAverages(hwState); }\n")
 
     def test_min_and_max_drop_an_extreme_the_server_no_longer_keeps(self):
         # 600 requests, oldest first; the slowest (1 t/s) is request 50, the fastest (999 t/s) request 550
         rows = [{"id": f"r{i}", "time": 1000 + i, "decode_tok_s": 1 if i == 50 else 999 if i == 550 else 20 + i % 7,
                  "prompt_tokens": 1000, "reused": 200, "prompt_ms": 400} for i in range(600)]
         got = run(self.code + f"""
-let m = new Map(); for (const r of {json.dumps(rows)}) m.set(r.id, r);
-m = keepNewest(m, SPEED_KEPT); speedWin = m; fillSpeedRange();
-process.stdout.write(JSON.stringify({{size: m.size, oldest: Math.min(...[...m.values()].map(r => r.time)), range: speedRange([...m.values()]),
+const rows = {json.dumps(rows)};
+let st = speedStep(null, rows.slice(0, 300), 7);           // the first poll of a window asks for the full pull
+const first = st.pullAll;
+st = speedStep(st, rows.slice(300), 7);                    // later polls add to it
+fillSpeedRange(st.range); const m = st.rows;
+process.stdout.write(JSON.stringify({{first, later: st.pullAll, size: m.size, oldest: Math.min(...[...m.values()].map(r => r.time)), range: st.range,
   text: $('sr-speed').textContent, title: $('sr-speed').title, prefill: $('sr-prefill').textContent}}));""")
+        self.assertEqual((got["first"], got["later"]), (True, False))
         self.assertEqual(got["size"], 500)
         self.assertEqual(got["oldest"], 1100)
         self.assertEqual(got["range"]["decode"], {"min": 20, "max": 999, "n": 500})
@@ -63,13 +71,12 @@ process.stdout.write(JSON.stringify({{size: m.size, oldest: Math.min(...[...m.va
         polls = [(0, True, 100, [40, 50]), (1, True, 100, [40, 50]), (2, True, 200, [60, None]), (62, True, 300, [70, 70]),
                  (63, False, 900, [99, 99]), (64, False, 900, [99, 99]), (65, True, None, [80, 80])]
         got = run(self.code + f"""
-let now = 0; Date.now = () => now * 1000;
 const out = [];
 for (const [t, working, p, temps] of {json.dumps(polls)}) {{
-  now = t; sampleHw({{gpu_power: p, gpus: temps.map((x, i) => ({{index: i, temp: x, name: 'GPU ' + i}}))}}, working, '1|m');
+  sampleHw({{gpu_power: p, gpus: temps.map((x, i) => ({{index: i, temp: x, name: 'GPU ' + i}}))}}, working, '1|m', t);
   out.push([$('sr-power').textContent, $('sr-temp').textContent]);
 }}
-process.stdout.write(JSON.stringify({{out, avg: hwAverages(hwWin), power: $('sr-power').title, temp: $('sr-temp').title}}));""")
+process.stdout.write(JSON.stringify({{out, avg: hwAverages(hwState.win), power: $('sr-power').title, temp: $('sr-temp').title}}));""")
         # weights: 1 (first poll), 1, 1, 2 (60 s gap capped), idle polls out, 1 (the poll after an idle one)
         avg = got["avg"]
         self.assertEqual(avg["seconds"], 6)
@@ -82,19 +89,18 @@ process.stdout.write(JSON.stringify({{out, avg: hwAverages(hwWin), power: $('sr-
 
     def test_a_new_totals_window_or_another_model_starts_afresh(self):
         got = run(self.code + """
-let now = 0; Date.now = () => now * 1000;
 const hw = (p) => ({gpu_power: p, gpus: [{index: 0, temp: 50, name: 'A'}]});
 const seen = [];
 for (const [t, p, key] of [[0, 100, '1|a'], [1, 100, '1|a'], [2, 300, '1|b'], [3, 300, '1|b'], [4, 500, '2|b']]) {
-  now = t; sampleHw(hw(p), true, key); seen.push($('sr-power').textContent);
+  sampleHw(hw(p), true, key, t); seen.push($('sr-power').textContent);
 }
 process.stdout.write(JSON.stringify(seen));""")
         self.assertEqual(got, ["avg 100 W", "avg 100 W", "avg 300 W", "avg 300 W", "avg 500 W"])
 
     def test_no_samples_and_no_cards_show_nothing(self):
         got = run(self.code + """
-sampleHw({gpus: []}, true, 'k'); sampleHw({gpu_power: null, gpus: []}, false, 'k');
-speedWin = new Map(); fillSpeedRange();
+sampleHw({gpus: []}, true, 'k', 0); sampleHw({gpu_power: null, gpus: []}, false, 'k', 1);
+fillSpeedRange(speedStep(null, [], 1).range);
 process.stdout.write(JSON.stringify([$('sr-power').textContent, $('sr-temp').textContent, $('sr-speed').textContent, $('sr-speed').title]));""")
         self.assertEqual(got, ["", "", "", ""])
 

@@ -24,13 +24,39 @@ def run_model(expr: str, **values):
     return json.loads(out.stdout)
 
 
-def model(live, **ui):
+def model(live, multi=False, **ui):
+    """multi=True: the multi-slot view is up, the way a poll inside the hold sees it (running may already be below 2)."""
+    if multi:
+        ui = {"now": 1000, "multiUntil": 2000, **ui}
     return run_model("monitorModel(live, ui)", live=live, ui=ui)
 
 
 SLOT = {"decoding": lambda slot, **kw: {"slot": slot, "state": "decoding", "generated": 5, "max_tokens": 50, **kw},
         "reading": lambda slot, **kw: {"slot": slot, "state": "reading", "prompt_tokens": 200, "prompt_read": 50, **kw},
         "idle": lambda slot, **kw: {"slot": slot, "state": "idle", "held_tokens": 10, **kw}}
+
+
+@unittest.skipUnless(NODE, "node is needed to run the page's own code")
+class MultiHold(unittest.TestCase):
+    """The multi-slot view stays up MULTI_HOLD_MS (2 s) after running drops below 2: one request ending and the next starting
+    does not flicker it to single. The hold is the model's answer (multiUntil), handed back on the next poll."""
+    def polls(self, steps):
+        # steps: (ms, running); each poll gets the previous answer's multiUntil
+        return run_model("(() => { let until = 0; return steps.map(([now, running]) => {"
+                         " const m = monitorModel({state: 'generating', running, slots: []}, {now, multiUntil: until});"
+                         " until = m.multiUntil; return [m.view, m.multiUntil]; }); })()", steps=steps)
+
+    def test_held_for_two_seconds_then_single(self):
+        got = self.polls([[10_000, 2], [11_000, 1], [11_999, 1], [12_000, 1]])
+        self.assertEqual(got, [["multi", 12_000], ["multi", 12_000], ["multi", 12_000], ["single", 12_000]])
+
+    def test_running_again_renews_the_hold(self):
+        got = self.polls([[10_000, 3], [11_500, 1], [11_900, 2], [13_000, 1], [14_000, 1]])
+        self.assertEqual([v for v, _ in got], ["multi", "multi", "multi", "multi", "single"])
+        self.assertEqual(got[2][1], 13_900)
+
+    def test_one_request_never_opens_it(self):
+        self.assertEqual(self.polls([[0, 1], [1000, 0]]), [["single", 0], ["single", 0]])
 
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")

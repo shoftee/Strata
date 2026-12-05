@@ -35,8 +35,28 @@ class WebLoadUnloadMarkup(unittest.TestCase):
 
     def test_unload_asks_first_and_never_interrupts_a_turn(self):
         self.assertIn("confirm(tr(\"model.confirmUnload\"", self.js)
-        self.assertIn("turnBlocksUnload(live)", self.js)
-        self.assertIn("function turnBlocksUnload(live)", self.js)
+        self.assertIn("turnBlocksUnload(live, pageState())", self.js)
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page's own code")
+    def test_what_blocks_an_unload_comes_from_the_page_state_it_is_given(self):
+        # pageBusy / imageLive / turnBlocksUnload read the snapshot passed in (pageState()), not the page's globals
+        def fn(name):
+            start = self.js.index(f"function {name}(")
+            return self.js[start:self.js.index("\n}\n", start) + 3]
+        idle = '{localTurn: false, imageBusy: false}'
+        script = (f"require({str(WEB / 'i18n.js')!r}); const {{queuedOf}} = require({str(WEB / 'monitor-model.js')!r});\n"
+                  "const busy = 1, imageBusy = true;\n"   # globals that say "busy": the functions must not read them
+                  + fn("pageBusy") + fn("imageLive") + fn("turnBlocksUnload") +
+                  "process.stdout.write(JSON.stringify(["
+                  f"turnBlocksUnload({{state: 'idle'}}, {idle}),"
+                  "turnBlocksUnload({state: 'idle'}, {localTurn: true, imageBusy: false}),"
+                  "turnBlocksUnload({state: 'idle'}, {localTurn: false, imageBusy: true}),"
+                  f"turnBlocksUnload({{state: 'generating'}}, {idle}),"
+                  f"imageLive({{phase: 'generating an image'}}, {idle}),"
+                  "imageLive({state: 'generating'}, {imageBusy: true}),"
+                  "imageLive({state: 'idle'}, {imageBusy: true})]));")
+        out = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60, check=True)
+        self.assertEqual(out.stdout, "[false,true,true,true,true,false,true]")
 
     def test_401_gets_the_key_copy(self):
         # The control POST answers a 401 the way poll and send do, not with a bare HTTP line.
