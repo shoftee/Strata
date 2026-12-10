@@ -1851,6 +1851,7 @@ test images.
 | Bare `--prefill auto` takes 32768-token chunks (16384 up to 0.2.10) | gfx12, Linux, one card | `STRATA_GFX12_CHUNK=0` (8192) or `=16` (16384), or `STRATA_GFX12_DEFAULTS=0` | An explicit `--prefill N`, `auto:N` or `STRATA_PREFILL_AUTO_MAX` is untouched. A 20K prompt is one chunk instead of 16384 + a tail (R9700, IQ3_S: 20K +12%, 32K +1.3%, 64K +2.6%; UD-Q4_K_XL 20K +26%); first-token KL against 16384 is at most 5e-5. The loan of cache slots is taken only for what a prompt needs; when the RAM left does not cover it the ceiling steps down to 16384, then 8192. |
 | K-quant experts read the prompt on MMQ | gfx12, Linux: UD-Q4/Q5/Q6_K_XL files (Q4_K, Q5_K, Q5_1, Q6_K experts) | `STRATA_MMQ_KQ=0` or `STRATA_GFX12_DEFAULTS=0` | Instead of dequantizing the experts to FP16 for hipBLASLt (R9700, UD-Q4_K_XL: prompt 4K +10%, 8K +14%, 32K +17%). It rounds differently: first-token KL against the FP16 path about 0.03. Models without K-quant experts never read it. |
 | gfx12 prompt staging ring | gfx12, Linux | `STRATA_GFX12_RING=0` or `STRATA_PREFILL_RING=96` | 256 slots below ~6K-token chunks, 192 up to 12K, 96 above (was 96): prompt 4K +16%, 2K +2%, 8K +3% on an R9700; bit-identical. |
+| Verify window launched from a helper thread (`STRATA_VERIFY_ASYNC_LAUNCH=1`) | Windows HIP: gfx1151 (Strix Halo) and gfx12 (RX 9060 XT / 9070 XT) | `STRATA_VERIFY_ASYNC_LAUNCH=0`, or `STRATA_GFX1151_DEFAULTS=0` / `STRATA_GFX12_DEFAULTS=0` | The main thread serves the GPU's doorbells while the launch call runs. Without it some starts stop after `captured the 1-token window` and Windows resets the driver (#7915, #7967). RX 9070 XT, reported in #7915: about 5 of 13 starts hung before, 0 of 6 with it; decode unchanged (122 tok/s with MTP at 256K). |
 | Per-architecture bitwise sets | sm_86, sm_60, sm_120 | See [below](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) | |
 | `STRATA_ADAPT_CALLBACK_WARMUP` | Linux | `=0` | Starts the GPU host-callback thread before the CPU pool pins the host thread. |
 | `STRATA_ADAPT_SIGNAL` | CUDA | `host` / `copy` | The overlap's per-layer "landed" signal is a stream-ordered copy into pinned memory on Linux and a host function on Windows. |
@@ -2282,6 +2283,32 @@ model's.
 **Measured here** (Q2_0, fixed experts, 2,557 teacher-forced tokens of code, a document and a chat): the top-1 token
 changes at 10% of positions, mean KL from the stock model 0.063 nats (max 4.1), perplexity +15% on code, +2.3% on
 the document, +0.4% on the chat.
+
+### The NVIDIA speed parts of the community work (PR #8211): opt-in
+
+The kernel and batching changes of the community NVIDIA work (PR #8211, 0.1.76) are opt-in on every card: with nothing set, every NVIDIA
+card, and every AMD (HIP), Apple (Metal) and Intel (SYCL) build, runs as 0.1.75.1 did. On an RTX PRO 6000 Blackwell they measured +13 %
+decode, but their greedy output was not yet shown identical to 0.1.75.1, so they wait for that gate (or the owner's yes).
+
+- Turning them on (`engine/include/strata/core/nv8211.hpp`): `STRATA_NV8211=1` on every NVIDIA card; per architecture
+  `STRATA_SM120_PERF=1` (12.0, the measured desktop cards only: RTX PRO 6000 Blackwell, RTX 5090, RTX 5080), `STRATA_SM120_5070=1` (the
+  desktop RTX 5070 12 GB), `STRATA_SM120_UNMEASURED=1` (any other 12.0 card: RTX 50 laptops, 5070 Ti, 5060 / 5060 Ti, RTX PRO 4000 / 5000),
+  `STRATA_SM121_PERF=1`, `STRATA_SM89_PERF=1`, `STRATA_SM86_PERF=1`, `STRATA_SM70_PERF=1` (a V100 4K prompt was 4.8 % slower with
+  them), `STRATA_SM60_PERF=1`. `STRATA_NV8211=0` keeps every card on the released path whatever else is set.
+- The SM*_PERF switches also turn the released per-architecture sets of the table above on and off: `=0` is therefore NOT the 0.1.75.1
+  path (0.1.75.1 itself is slower with `STRATA_SM120_PERF=0`). The released path is: nothing set, or `STRATA_NV8211=0`.
+- What they turn on (each keeps its own switch too): the QSA scorer `STRATA_SELECT_TC_V2` and prompt top-k (`STRATA_TOPK_512`,
+  `STRATA_TOPK_WIDE_V2`), PDL launches of the fused router, the sm_120 kernel paths (`STRATA_MOE_SH9`, `STRATA_GDN_W64_PIPE` and the
+  other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
+  `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
+- Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
+  `STRATA_HC_Q8_FAST`).
+- On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
+- strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (CMake default
+  OFF). The CUDA 13 packages (Windows and Linux) are built with it, so an RTX 50 / RTX PRO 6000 owner can opt in; with neither switch set
+  that build runs the stock path (the same kernels as a build without the option). The CUDA 12 packages are built without it: there the
+  switch is ignored with one line. `--kv seal4` / `seal2` need it on.
 
 ---
 
