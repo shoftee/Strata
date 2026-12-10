@@ -102,7 +102,7 @@
               detail: `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`};
     if (live.state === "unloaded") return {label: "Unloaded", detail: "Load brings it back. A message does too.", pct: 0, tone: ""};
     return {label: "Waiting for a request", pct: 0, tone: "",
-            detail: last ? `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}` : ""};
+            detail: last ? `last: ${fmt(last.output_tokens)} tokens${lastDecode(last) != null ? ` at ${fmt(lastDecode(last), 1)} tok/s` : ""}` : ""};
   }
 
   // the header pills: one per running row in the multi view, else one for the request (and the queue beside it)
@@ -138,16 +138,24 @@
     return !queued ? [one] : running ? [one, queued] : [queued];
   }
 
+  // #8545: a request's first token comes with the prefill, the decode rate is about the tokens after it, so a one-token
+  // request's decode_tok_s is a few milliseconds of bookkeeping (it read thousands of tokens a second): not a sample.
+  function lastDecode(last) {
+    return last && last.output_tokens > 1 && Number.isFinite(last.decode_tok_s) ? last.decode_tok_s : null;
+  }
+
   // The Speed and Prefill cards. Idle: not the last request's speed (one request is noisy) but the run's average from the
   // server's totals (token-weighted, the same figure the engine's DONE lines and Prometheus report). Live stays live.
+  // #8545: when every request gave one token (output_tokens == requests) there is no run average either.
   function speedCards(live, ui) {
     const {totals, last} = ui;
-    const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > 0 ? totals.output_tokens / (totals.decode_ms / 1000) : null;
+    const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? totals.output_tokens / (totals.decode_ms / 1000) : null;
+    const lastSpeed = lastDecode(last);
     const readTokens = totals ? totals.prompt_tokens - (totals.reused || 0) : 0;
     const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
     const running = live.state === "reading" || live.state === "generating";
     const several = (live.running || 0) >= 2;
-    const decode = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
+    const decode = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : lastSpeed;
     // the live prefill figure only while a request runs; unloaded (or idle) falls back to the run average like the label says
     const prefill = running ? live.prefill_tok_s_mean
                   : avgPrefill != null ? avgPrefill
@@ -155,7 +163,7 @@
     return {
       speed: {value: decode == null ? null : fmt(decode, 1),
               label: live.state === "generating" ? (several ? "Decode now · all requests" : "Decode now")
-                   : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode"},
+                   : avgDecode != null ? "Decode · run average" : lastSpeed != null ? "Decode last request" : "Decode"},
       // with several running, the figure is the newest running request's own (the slot rows have the others')
       prefill: {value: prefill == null ? null : fmt(prefill),
                 label: several && running ? "Prefill · newest request"

@@ -179,7 +179,7 @@ class StateCard(unittest.TestCase):
 class SpeedCards(unittest.TestCase):
     """The run average while idle (keinebenutzer/STRATA-average-patch), live while a request runs."""
     TOTALS = {"requests": 12, "prompt_tokens": 90000, "reused": 5000, "output_tokens": 40000, "prompt_ms": 120000.0, "decode_ms": 1000000.0}
-    LAST = {"decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
+    LAST = {"output_tokens": 100, "decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
 
     def cards(self, live, last=LAST, totals=TOTALS):
         m = model(live, last=last, totals=totals)
@@ -203,6 +203,21 @@ class SpeedCards(unittest.TestCase):
             self.assertEqual(self.cards({"state": "idle"}, totals=totals),
                              {"speed": ("50.5", "Decode last request"), "prefill": ("500", "Prefill last request")}, totals)
         self.assertEqual(self.cards({"state": "idle"}, last=None, totals=None), {"speed": (None, "Decode"), "prefill": (None, "Prefill")})
+
+    def test_single_token_last_request_is_not_a_decode_sample(self):
+        last = {**self.LAST, "output_tokens": 1, "decode_tok_s": 5000}
+        self.assertEqual(self.cards({"state": "idle"}, last=last, totals=None)["speed"], (None, "Decode"))
+        self.assertEqual(self.cards({"state": "idle"}, last=last)["speed"], ("40.0", "Decode · run average"))
+        self.assertEqual(model({"state": "idle"}, last=last)["state"]["detail"], "last: 1 tokens")
+
+    def test_a_run_of_one_token_requests_has_no_decode_average(self):
+        """#8545 (upstream's fix to app.js, ported to the fork's monitor-model.js): one 1-token request gave "Decode avg 6,666.7 t/s" from the run totals."""
+        one = {"requests": 1, "prompt_tokens": 25, "reused": 0, "output_tokens": 1, "prompt_ms": 120.0, "decode_ms": 0.15}
+        last = {"output_tokens": 1, "decode_tok_s": 6666.7, "prompt_ms": 120.0, "prompt_tokens": 25, "reused": 0}
+        self.assertEqual(self.cards({"state": "idle"}, last=last, totals=one)["speed"], (None, "Decode"))
+        self.assertEqual(self.cards({"state": "idle"}, last=last, totals={**one, "requests": 2, "output_tokens": 2, "decode_ms": 0.3})["speed"], (None, "Decode"))
+        real = {**one, "requests": 2, "output_tokens": 202, "decode_ms": 4000.0}
+        self.assertEqual(self.cards({"state": "idle"}, last=last, totals=real)["speed"], ("50.5", "Decode · run average"))
 
     def test_unloaded_shows_the_average_not_a_stale_live_figure(self):
         self.assertEqual(self.cards({"state": "unloaded", "prefill_tok_s_mean": 999})["prefill"], ("708", "Prefill · run average"))
