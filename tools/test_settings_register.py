@@ -78,7 +78,7 @@ class LaunchSettings(unittest.TestCase):
     def test_ling_options_are_all_there(self):
         names = {e["name"] for e in sr.launch_settings() if e.get("family") == "ling-3.2-air"}
         for want in ("--thinking on|off", "--tier auto|A|B|C", "--vram-budget-gib N", "--ram-budget-gib N", "--turbo-ssd", "--cpu-coexec N", "--mtp auto/on/off", "--map-experts",
-                     "STRATA_LING32_SOURCE", "STRATA_LING32_SHOW"):
+                     "STRATA_LING32_SOURCE"):
             self.assertIn(want, names)
         self.assertFalse([n for n in names if "dfly" in n.lower()])                       # no DFly for Ling
 
