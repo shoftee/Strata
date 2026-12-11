@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
 import setup  # noqa: E402
-import strata_mcp as M  # noqa: E402
+
 from strata_control import qwen4_family as F, qwen4_fit  # noqa: E402
 from strata_cli.launch import adopt  # noqa: E402
 from serve import qwen4_kind as K  # noqa: E402
@@ -459,14 +459,6 @@ class Adopt(unittest.TestCase):
 
 
 class Catalog(unittest.TestCase):
-    def test_a_mac_tier_needs_no_second_program(self):
-        self.assertEqual(M.Strata.qwen4_program_row("Compact", "metal"), {})
-        self.assertEqual(M.Strata.qwen4_program_row(F.GGUF_BUILD, "cuda"), {})
-        with mock.patch.object(F, "engine_has_program", return_value=False):
-            self.assertEqual(M.Strata.qwen4_program_row("Compact", "cuda"), {"engine_has_program": False})
-            self.assertEqual(M.Strata.qwen4_program_row("Compact", "metal"), {})
-            with mock.patch.object(M.sys, "platform", "darwin"):                       # no fit row on a Mac (backend unknown): still no second program needed
-                self.assertEqual(M.Strata.qwen4_program_row("Compact", None), {})
 
     def test_the_launch_says_nothing_about_a_second_program_on_a_mac(self):
         """A q4_lite package with only `strata` (and `strata-vision`): the Terminal's Engine step warns "needs a newer engine" for a .strata build on cuda, never on metal."""

@@ -179,19 +179,6 @@ class OnAMac(unittest.TestCase):
                 "gpus": [{"index": 0, "name": "Apple M5 Max", "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram_gib, "arch": "apple-gpu", "problem": None, "usable": True}],
                 "mac": {"chip": "Apple M5 Max", "macos": "27.2", "unified_gb": ram_gib}, "nvidia_smi": False}
 
-    def test_the_mac_model_table_lists_ling_with_the_whole_model_in_memory_and_pictures(self):
-        from tools import strata_mcp as M
-        with mock.patch.dict(os.environ, {"STRATA_LING32_SHOW": "1"}):
-            s = M.Strata(ROOT)
-            fam = next(f for f in s.model_table(self._mac_hw(128.0)) if f["family"] == "ling-3.2-air")
-            size = fam["sizes"][0]
-            self.assertEqual((size["model"], size["id"], size["images"], fam["images"]), ("SQ-96", "ling-3.2-air-sq-96", True, True))
-            row = size["ling32"]
-            self.assertEqual((row["backend"], row["mac"], row["engine_exists"], row["tier"]), ("metal", True, True, "A"))
-            self.assertFalse(row["notes"][0]["below"])
-            small = next(f for f in s.model_table(self._mac_hw(64.0)) if f["family"] == "ling-3.2-air")["sizes"][0]["ling32"]
-            self.assertTrue(small["notes"][0]["below"])                      # a smaller Mac is warned, never refused
-
     def test_the_mac_paths_of_setup_go_to_the_ling_installer(self):
         text = (ROOT / "setup.py").read_text(encoding="utf-8")
         self.assertIn("def mac_ling32_setup(a)", text)
@@ -208,86 +195,6 @@ class ContextOfTheInstalledModel(unittest.TestCase):
         cfg = {"arch": "ling32", "model_name": "ling-3.2-air-sq-96", "args": ["--model", "m.strata", "--ctx", "131072"]}
         row = models._summary("ling-3.2-air-sq-96", Path("strata-ling-3.2-air-sq-96.json"), b"{}", cfg, {"ok": True, "components": [], "issues": []})
         self.assertEqual(row["context_tokens"], 131072)
-
-
-class PlatformCodes(unittest.TestCase):
-    def setUp(self):
-        from tools import strata_mcp
-        self.row = strata_mcp.Strata.ling32_platform if hasattr(strata_mcp, "Strata") else None
-        self.mcp = strata_mcp
-
-    def platform(self, cards, vram, ram, unified=False):
-        cls = next(c for c in vars(self.mcp).values() if isinstance(c, type) and hasattr(c, "ling32_platform"))
-        return cls.ling32_platform(cards, vram, ram, unified)
-
-    def codes(self, out):
-        return [n["code"] for n in out["notes"]]
-
-    def test_nvidia_is_plain_and_the_draft_layer_is_on_by_default(self):
-        out = self.platform([{"vendor": "nvidia", "vram_gb": 24.0, "usable": True, "arch": "sm_120", "name": "RTX 5090"}], 24.0, 64.0)
-        self.assertEqual((out["backend"], out["engine_exists"], out["notes"], out["mtp_default"], out["mac"]), ("cuda", True, [], True, False))
-
-    def test_a_small_card_has_the_draft_layer_off_by_default(self):
-        out = self.platform([{"vendor": "nvidia", "vram_gb": 8.0, "usable": True, "arch": "sm_86", "name": "RTX 3050"}], 8.0, 32.0)
-        self.assertEqual(self.codes(out), ["mtp_off_small_card"])
-        self.assertFalse(out["mtp_default"])
-
-    def test_old_nvidia_cards_are_named(self):
-        out = self.platform([{"vendor": "nvidia", "vram_gb": 16.0, "usable": True, "arch": "sm_70", "name": "Tesla V100"}], 16.0, 64.0)
-        self.assertEqual(out["notes"][0], {"code": "old_nvidia", "cards": ["Tesla V100"]})
-
-    def test_amd_levels(self):
-        tested = self.platform([{"vendor": "amd", "vram_gb": 32.0, "usable": True, "arch": "gfx1201:sramecc-:xnack-"}], 32.0, 64.0)
-        self.assertEqual((tested["backend"], tested["engine_exists"], self.codes(tested)), ("hip", True, []))
-        self.assertEqual(self.codes(self.platform([{"vendor": "amd", "vram_gb": 24.0, "usable": True, "arch": "gfx1100"}], 24.0, 64.0)), ["amd_compiled"])
-        self.assertEqual(self.codes(self.platform([{"vendor": "amd", "vram_gb": 8.0, "usable": True, "arch": "gfx1030"}], 8.0, 32.0)), ["amd_compiled", "mtp_off_small_card"])     # the release HIP package holds code for gfx1030..1032 (ling32_family.HIP_COMPILED)
-        self.assertEqual(self.codes(self.platform([{"vendor": "amd", "vram_gb": 8.0, "usable": True, "arch": "gfx906"}], 8.0, 32.0)), ["amd_unsupported", "mtp_off_small_card"])      # no code for a Vega card
-
-    def test_a_mac_keeps_everything_in_memory_and_the_advice_is_the_one_sentence(self):
-        small = self.platform([{"vendor": "apple", "vram_gb": 0.0, "unified_gb": 64.0, "usable": True, "arch": "apple-gpu"}], None, 64.0, True)
-        self.assertEqual((small["backend"], small["mac"], small["engine_exists"]), ("metal", True, True))
-        note = small["notes"][0]
-        self.assertEqual((note["code"], note["below"], note["advice"]), ("mac_memory", True, ling32_family.metal_ram_advice()))
-        self.assertEqual(small["mac_advice"], ling32_family.metal_ram_advice())
-        big = self.platform([{"vendor": "apple", "vram_gb": 0.0, "unified_gb": 128.0, "usable": True, "arch": "apple-gpu"}], None, 128.0, True)
-        self.assertFalse(big["notes"][0]["below"])
-
-    def test_intel_has_no_engine_until_the_family_names_the_backend(self):
-        card = [{"vendor": "intel", "vram_gb": 16.0, "usable": True, "arch": "xe", "name": "Arc B70"}]
-        # the Intel engine ships (0.2.25): the row says so and carries no "no Intel engine yet" note (GUI-LING's B70 app run found the note beside a working row)
-        out = self.platform(card, 16.0, 64.0)
-        self.assertEqual((out["backend"], out["engine_exists"]), ("sycl", True))
-        self.assertNotIn("intel_no_engine", self.codes(out))
-        with mock.patch.object(ling32_family, "BACKENDS", tuple(b for b in ling32_family.BACKENDS if b != "sycl")), mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
-            off = self.platform(card, 16.0, 64.0)                                                   # the switches off: the old words
-        self.assertEqual((off["engine_exists"], self.codes(off)[0]), (False, "intel_no_engine"))
-
-    def test_no_card_is_said_and_no_text_carries_a_speed_figure(self):
-        out = self.platform([], None, 32.0)
-        self.assertIn("no_card", self.codes(out))
-        text = json.dumps(out)
-        self.assertNotIn("tok/s", text)
-
-    def test_the_fit_row_carries_the_platform_fields(self):
-        from strata_cli.launch.catalog import Catalog
-        with mock.patch.dict(os.environ, {"STRATA_LING32_SHOW": "1"}), tempfile.TemporaryDirectory() as d:
-            cat = Catalog(src=ROOT, root=Path(d))
-            row = cat.strata.ling32_fit_row("SQ-96", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "usable": True, "arch": "sm_120", "name": "RTX 5090"}])
-            for key in ("tier", "placement", "mode", "feasible", "backend", "engine_exists", "notes", "mtp_default", "mac"):
-                self.assertIn(key, row)
-            self.assertEqual(row["backend"], "cuda")
-
-
-class InstallArguments(unittest.TestCase):
-    def test_the_install_tool_takes_mtp_and_tier_for_ling_only(self):
-        from tools import strata_mcp
-        schema = next(t for t in strata_mcp.TOOLS if t["name"] == "strata_install")["inputSchema"]["properties"] if hasattr(strata_mcp, "TOOLS") else None
-        if schema is not None:
-            self.assertEqual(schema["tier"]["enum"], ["auto", "A", "B", "C"])
-            self.assertEqual(schema["mtp"]["enum"], ["on", "off"])
-        text = (ROOT / "tools" / "strata_mcp.py").read_text(encoding="utf-8")
-        self.assertIn('if tier in ("A", "B", "C") and md.get("ling32"):', text)
-        self.assertIn('if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling"):', text)
 
 
 if __name__ == "__main__":

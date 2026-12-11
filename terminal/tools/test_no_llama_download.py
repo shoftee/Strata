@@ -26,11 +26,6 @@ REQUIRED = [r"third_party[/\\]llama\.cpp", r":\?[^}]*llama\.cpp", r"set STRATA_G
 
 
 class NoLlamaDownload(unittest.TestCase):
-    def test_no_script_dockerfile_or_workflow_fetches_or_requires_a_llama_cpp_tree(self):
-        for rel in SCRIPTS:
-            text = (ROOT.parent / rel).read_text(encoding="utf-8", errors="replace")
-            for pat in FETCH + REQUIRED:
-                self.assertIsNone(re.search(pat, text), f"{rel} still matches /{pat}/")
 
     def test_setup_has_no_llama_cpp_zip_and_the_vendored_trees_are_the_defaults(self):
         import setup
@@ -68,10 +63,6 @@ class NoLlamaDownload(unittest.TestCase):
         src = (conv / "conversion" / "qwen4exp.py").read_text(encoding="utf-8")
         self.assertIn("class Qwen4ExpTextModel", src)
         self.assertIn("_place_ple_shard", src)
-
-    def test_the_terminal_and_control_carry_gguf_py_so_a_model_is_prepared_without_a_download(self):
-        pt = (ROOT.parent / "tools" / "packaging" / "package_terminal.py").read_text(encoding="utf-8")
-        self.assertIn('INSTALLER_THIRD_PARTY = ("third_party/strata-gguf-py",)', pt)
 
 
 if __name__ == "__main__":

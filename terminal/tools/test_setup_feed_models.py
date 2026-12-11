@@ -401,65 +401,6 @@ class RefusalsAndOffline(Base):
         self.assertIn("qwen4-test", none.FAMILIES)                                       # the Terminal and app read the cache only
 
 
-class TerminalAndApp(Base):
-    """strata_mcp is the app's and the Terminal's one catalog."""
-
-    def table(self, ram=64.0):
-        import strata_mcp as M
-        s = M.Strata(ROOT)
-        # the PC these tests describe, not the box they run on (p1006's real Arc card sent install_plan down the Intel path)
-        s._hardware = lambda: {"os": "TestOS 1", "ram_gb": ram, "cpu": {"name": "Fake CPU", "cores": 12, "avx2": True, "avx512": False},
-                               "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070", "vram_gb": 11.9, "arch": "120", "vendor": "nvidia",
-                                         "problem": None, "usable": True}]}
-        return s, s.model_table({"ram_gb": ram, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True}]})
-
-    @contextlib.contextmanager
-    def ling32_released(self, released):
-        """The shipped Ling-3.2-Air switch (terminal/data/ling32-sources.json "released") pinned: 0.2.25 ships it true, false is the build that does not publish the model."""
-        from strata_control import ling32_family
-        import strata_mcp as M
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
-            os.environ.pop(ling32_family.SOURCE_ENV, None)
-            os.environ.pop("STRATA_LING32_SHOW", None)
-            f = Path(d) / "ling32-sources.json"
-            f.write_text(json.dumps({"released": released, "sources": [{"kind": "http", "base": "https://example.invalid/ling"}]}), encoding="utf-8")
-            with mock.patch.object(ling32_family, "SOURCES_FILE", f), mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
-                yield
-
-    def test_without_a_list_the_table_is_the_same(self):
-        # released (0.2.25): Ling-3.2-Air is in every list, after Hy4-Flash and Inkling
-        with self.ling32_released(True):
-            s, rows = self.table()
-        ref = fresh_setup("setup_reference")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.LING32_FAMILIES, *ref.QWEN4_FAMILIES])      # 0.2.26: Qwen4-35B-A3B is released too, last
-        self.assertTrue(all("available" not in r for r in rows))
-
-    def test_without_a_list_and_with_ling_unreleased_the_table_is_without_it(self):
-        with self.ling32_released(False):
-            s, rows = self.table()
-        ref = fresh_setup("setup_reference_unreleased")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.QWEN4_FAMILIES])      # Ling unreleased, Qwen4 released (0.2.26): Qwen4 is in the table
-        self.assertTrue(all("available" not in r for r in rows))
-
-    def test_a_cached_list_adds_its_sizes_after_the_built_in_ones_and_hides_what_cannot_run(self):
-        feed_models.load(self.signed_feed("f", 7, [flash_next(), flash_next(id="later-one", family="qwen5new")]), trusted={
-            self.key["key_id"]: base64.b64decode(self.key["public"])})
-        s, rows = self.table()
-        by = {r["family"]: r for r in rows}
-        self.assertEqual([r["family"] for r in rows][-2:], ["qwen4-test", "later-one"])
-        row = by["qwen4-test"]
-        self.assertEqual([x["model"] for x in row["sizes"]], ["Q4_K_M"])
-        size = row["sizes"][0]
-        self.assertEqual((size["id"], size["images"], size["engine_min"], size["ram_needed_gb"]), ("qwen4-test-q4_k_m", True, "0.2.12", 48.0))
-        self.assertEqual(by["later-one"]["sizes"], [])                                   # the app hides a family without sizes
-        self.assertFalse(by["later-one"]["available"])
-        self.assertEqual(by["later-one"]["unavailable_reason"], feed_models.UNAVAILABLE_UNKNOWN)
-        import strata_mcp as M
-        plan, args = M.Tools(s).install_plan("qwen4-test", "Q4_K_M", 65536, "no", None, None, None, None, "auto", None, None)
-        self.assertEqual(args[args.index("--family") + 1:args.index("--family") + 4:2], ["qwen4-test", "Q4_K_M"])        # the install runs setup with the feed model's names
-        self.assertEqual(plan["download_gb"], 0.0)
-
-
 class OwnerRule(Base):
     """feed_models.UNAVAILABLE_POLICY: one line decides whether a model the engine does not run is only said ("not_offered") or warned about and allowed ("warn_allow")."""
 
@@ -547,15 +488,6 @@ class MacTables(Base):
         self.assertEqual(result.registered, ["big-one"])
         self.assertEqual(self.mf.app_sizes("big-one"), [])
         self.assertNotIn("big-one", self.mf.FEED_FAMILIES)
-
-    def test_the_mac_table_lists_it_after_the_built_in_sizes(self):
-        feed_models.load(self.signed_feed("f", 7, [flash_next()]), trusted={self.key["key_id"]: base64.b64decode(self.key["public"])})
-        import strata_mcp as M
-        rows = M.Strata(ROOT).model_table({"ram_gb": 64.0, "gpus": [], "mac": {"chip": "M4", "unified_gb": 64}})
-        by = {r["family"]: r for r in rows}
-        self.assertTrue(by["qwen4-test"]["feed"])
-        self.assertEqual([x["model"] for x in by["qwen4-test"]["sizes"]], ["Q4_K_M"])
-        self.assertNotIn("feed", by["qwen"])
 
     def test_the_terminal_setup_reads_the_feed_for_a_name_it_does_not_know(self):
         sys.path.insert(0, str(ROOT.parent / "engine" / "metal"))

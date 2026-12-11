@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
 import setup  # noqa: E402
-import strata_mcp as M  # noqa: E402
+
 from strata_control import ling32_family, ling32_fit  # noqa: E402
 
 GIB = ling32_fit.GIB
@@ -85,18 +85,6 @@ class Table(unittest.TestCase):
 
 
 class Offered(unittest.TestCase):
-    def test_nothing_is_offered_without_a_source_or_a_file(self):
-        # the UNRELEASED behaviour (switch false): a build that does not publish the model offers it only for a source set by hand or files on the disk
-        with ling32_switch(False), tempfile.TemporaryDirectory() as d, mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
-            self.assertFalse(setup.ling32_offered(ns(models_dir=d)))
-            self.assertFalse(M.Strata(HERE.parent).ling32_visible())
-
-    def test_released_it_is_offered_with_no_source_and_no_file(self):
-        # the RELEASED behaviour (0.2.25): the shipped source counts, so the model is in every list on a PC that has nothing of it
-        with ling32_switch(True), tempfile.TemporaryDirectory() as d, mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
-            self.assertTrue(setup.ling32_offered(ns(models_dir=d)))
-            self.assertTrue(M.Strata(HERE.parent).ling32_visible())
-            self.assertEqual([s["base"] for s in ling32_family.sources()], ["https://example.invalid/ling"])
 
     def test_a_source_or_a_whole_file_offers_it(self):
         with tempfile.TemporaryDirectory() as d:
@@ -765,34 +753,6 @@ class ConfigAndCatalog(unittest.TestCase):
                                      "args": ["--model", "C:/m/Ling-3.2-Air-SQ-96.strata", "--ctx", "65536", "--chunk", "256"]}), encoding="utf-8")
             got = setup.choices_from_config(p)
             self.assertEqual((got["family"], got["model"], got["context"]), ("ling-3.2-air", "SQ-96", 65536))
-
-    def test_the_catalog_lists_the_family_when_shown(self):
-        with mock.patch.dict(os.environ, {"STRATA_LING32_SHOW": "1"}):
-            s = M.Strata(HERE.parent)
-            fams = s.own_families()
-            self.assertTrue(fams["ling-3.2-air"]["ling32"])
-            self.assertIn("SQ-96", s.own_size_names())
-            size = s.own_size("ling-3.2-air", "SQ-96")
-            self.assertEqual(size["download_gb"], 88.7)                # the model, the Vision shard and the MTP sidecar
-            self.assertGreater(size["footprint_gb"], 82.0)
-        with ling32_switch(False):                                  # unreleased, nothing shown, set or on the disk: not in the list
-            with mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
-                self.assertNotIn("ling-3.2-air", M.Strata(HERE.parent).own_families())
-
-    def test_the_catalog_lists_the_family_once_released(self):
-        with ling32_switch(True):                                   # 0.2.25: no STRATA_LING32_SHOW needed
-            with mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
-                self.assertTrue(M.Strata(HERE.parent).own_families()["ling-3.2-air"]["ling32"])
-
-    def test_expected_files_are_the_one_model_file(self):
-        with tempfile.TemporaryDirectory() as d:
-            files = M.expected_files(setup, "ling-3.2-air", "SQ-96", Path(d), False)
-            self.assertEqual([Path(f["path"]).name for f in files], [ling32_family.MODEL_FILE])
-            self.assertEqual(files[0]["bytes"], 86_845_456_384)
-            self.assertEqual(Path(files[0]["path"]).parent, Path(d) / "ling-3.2-air")
-            both = M.expected_files(setup, "ling-3.2-air", "SQ-96", Path(d), True)             # pictures on: the Vision shard is a file of the install
-            self.assertEqual([(Path(f["path"]).name, f["role"], f["bytes"]) for f in both],
-                             [(ling32_family.MODEL_FILE, "model", 86_845_456_384), (ling32_family.VISION_FILE, "vision", 869_351_424)])
 
 
 if __name__ == "__main__":

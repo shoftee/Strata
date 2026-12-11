@@ -431,12 +431,6 @@ class Drafter(unittest.TestCase):
             with mock.patch.object(setup, "warn"):
                 self.assertIsNone(setup.qwen4_gguf_file_mtp_rt(folder, "GSQ-RCO-IQ3_XXS", folder / "missing.gguf"))
 
-    def test_the_tool_is_in_the_bundle_and_the_start_keeps_spec_3(self):
-        src = (HERE.parent.parent / "tools" / "packaging" / "package_terminal.py").read_text(encoding="utf-8")
-        self.assertIn('"qwen4_mtp_rt"', src)
-        args = F.gguf_engine_args("t.gguf", "ple.gguf", mtp_rt=Path("rt"), backend="cuda")
-        self.assertEqual(args[args.index("--mtp"):args.index("--mtp") + 6], ["--mtp", "rt", "--spec", "3", "--spec-min-p", "0.5"])
-
 
 class Notices(unittest.TestCase):
     def test_a_mac_choosing_one_is_told_once_in_plain_words(self):

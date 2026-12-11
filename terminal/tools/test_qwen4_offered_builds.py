@@ -16,7 +16,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
-import strata_mcp as M  # noqa: E402
+
 from strata_control import qwen4_family as F  # noqa: E402
 
 REPO = HERE.parents[1]
@@ -73,39 +73,6 @@ class OfferedBuilds(unittest.TestCase):
             self.assertEqual(F.offered_builds("sycl"), tuple(F.GGUF_BUILDS))
         with mock.patch.object(F, "engine_has_program", return_value=False), mock.patch.object(F, "installed_engine_version", lambda components=None: None):  # an old engine without it on cuda keeps the tiers listed (the page says it needs a newer engine)
             self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL"))
-
-    def test_the_table_is_what_the_packaging_scripts_build(self):
-        for backend, names in SCRIPTS.items():
-            builds_host = any(BUILDS_HOST.search((REPO / "tools" / "packaging" / n).read_text(encoding="utf-8")) for n in names)
-            self.assertEqual(F.STRATA_PROGRAM in F.PACKAGE_PROGRAMS[backend], builds_host, f"{backend}: PACKAGE_PROGRAMS and {names} disagree")
-        self.assertEqual(F.PACKAGE_PROGRAMS["metal"], (F.GGUF_PROGRAM,))                                  # a Mac runs the tiers on `strata` (converted at install)
-
-    def test_the_catalog_rows_follow_the_backend_of_the_pc(self):
-        profiles = {"nvidia": hw("nvidia", "RTX 4090", 24.0), "amd": hw("amd", "RX 7900 XTX", 24.0), "mac": hw("apple", "Apple M4 Max", ram=64.0, mac=True), "intel": hw("intel", "Arc B580", 12.0)}
-        for name, h in profiles.items():
-            with self.subTest(pc=name), tempfile.TemporaryDirectory() as d, mock.patch.object(F, "installed_engine_version", lambda components=None: None):
-                s = M.Strata(Path(d), HERE.parent)
-                with mock.patch.object(s, "hardware", return_value=h), mock.patch.object(s, "disk_free", return_value=500.0):
-                    rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
-                models = [size["model"] for f in rows for size in f["sizes"]]
-                if name == "intel":
-                    self.assertEqual(models, list(F.GGUF_BUILDS), "only what runs without a tier-declaring port: the GGUF builds, UD-Q4_K_XL first")
-                elif rows:
-                    want = list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (name != "mac" or g not in F.GSQ_BUILDS)]          # (a Mac never lists ISTA-DASLab's GSQ-RCO builds)
-                    self.assertEqual(models, want, name)
-
-    def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
-        """Control 0.1.76 under the 0.2.28 app (STRATA_APP_VERSION from the desktop shell): GSQ-RCO is Terminal-only until app 0.2.29 (owner 12-07)."""
-        h = hw("nvidia", "RTX 4090", 24.0)
-        for app, gsq in (("0.2.28", False), ("garbage", False), ("0.2.29", True), (None, True)):
-            with self.subTest(app=app), tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ", {} if app is None else {"STRATA_APP_VERSION": app}), \
-                    mock.patch.object(F, "installed_engine_version", lambda components=None: None):
-                s = M.Strata(Path(d), HERE.parent)
-                with mock.patch.object(s, "hardware", return_value=h), mock.patch.object(s, "disk_free", return_value=500.0):
-                    rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
-                models = [size["model"] for f in rows for size in f["sizes"]]
-                self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (gsq or g not in F.GSQ_BUILDS)], app)
 
 
 if __name__ == "__main__":

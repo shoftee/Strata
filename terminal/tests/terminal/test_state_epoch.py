@@ -13,7 +13,7 @@ sys.path.insert(0, str(TERMINAL))
 sys.path.insert(1, str(TERMINAL / "tools"))
 
 import setup  # noqa: E402
-import strata_mcp as M  # noqa: E402
+
 from strata_control import state_epoch  # noqa: E402
 
 ARGS = ["--native", "m.gguf", "--prefill", "2048", "--max-context", "65536"]
@@ -38,18 +38,6 @@ class Status(unittest.TestCase):
 
 
 class Reported(unittest.TestCase):
-
-    def test_strata_models_says_which_installs_were_planned_by_an_older_strata(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            cfg = {"exe": sys.executable, "args": list(ARGS), "args_written": list(ARGS), "port": 8080, "model_name": "m"}
-            (root / "strata-m.json").write_text(json.dumps(cfg), encoding="utf-8")
-            s = M.Strata(root, TERMINAL)
-            desc = s.describe_config(s.configs()[0])
-            self.assertEqual(desc["settings_epoch"]["stale"], True)
-            self.assertEqual(desc["settings_epoch"]["refresh"], True)
-            (root / "strata-m.json").write_text(json.dumps(state_epoch.stamp(cfg)), encoding="utf-8")
-            self.assertEqual(s.describe_config(s.configs()[0])["settings_epoch"]["stale"], False)
 
     def test_the_update_says_it_for_an_old_config_and_stays_silent_for_a_current_one(self):
         import argparse

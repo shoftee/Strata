@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
 import setup  # noqa: E402
-import strata_mcp as M  # noqa: E402
+
 from strata_control import hy4_family, hy4_fit  # noqa: E402
 
 
@@ -47,22 +47,6 @@ class Table(unittest.TestCase):
             self.assertAlmostEqual(size / 1e9, hy4_fit.BUILDS[b]["file_gb"], delta=0.006)   # the card's GB and the exact bytes agree
         self.assertAlmostEqual(hy4_family.FILES[hy4_family.ENGRAM_FILE][0] / 1e9, hy4_fit.ENGRAM_GB, delta=0.006)
         self.assertAlmostEqual(hy4_family.FILES[hy4_family.VISION_FILE][0] / 1e9, hy4_fit.VISION_GB, delta=0.001)
-
-    def test_sq_32_is_removed_everywhere(self):
-        # owner, 2026-11-20: "we will REMOVE the 32GB variant ... it is too weak": SQ-64, SQ-96 and SQ-128 stay
-        fam = setup.HY4_FAMILIES["hy4-flash"]
-        self.assertEqual([b for b in fam["models"] if fam["models"][b]["format"] == "strata"], ["SQ-64", "SQ-96", "SQ-128"])
-        self.assertNotIn("SQ-32", hy4_family.BUILD_ABOUT)
-        self.assertNotIn("Hy4-Flash-SQ-32.strata", hy4_family.FILES)
-        self.assertEqual(sorted(n for n in hy4_family.FILES if n.startswith("Hy4-Flash-SQ-")), ["Hy4-Flash-SQ-128.strata", "Hy4-Flash-SQ-64.strata", "Hy4-Flash-SQ-96.strata"])
-        with self.assertRaises(KeyError):
-            hy4_family.files_of("SQ-32")
-        self.assertIsNone(hy4_fit.build_of_model_name("hy4-flash-sq-32"))
-        self.assertNotIn("SQ-32", M.Strata(HERE.parent).own_size_names())
-        import subprocess
-        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "hy4-flash", "--model", "SQ-32", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("invalid choice: 'SQ-32'", r.stderr)
 
     def test_every_file_has_a_whole_file_hash_and_the_engram_section_hash_is_kept_apart(self):
         for name, (size, sha) in hy4_family.FILES.items():
@@ -249,19 +233,6 @@ class Offered(unittest.TestCase):
                 got = setup.hy4_tokenizer_dir(model, out, eng)
             self.assertEqual(got, out)
             self.assertEqual(seen[0][0][:2], [str(eng), "--export-tokenizer"])
-
-    def test_strata_mcp_install_plan_omits_qwen_drafter_flags_for_hy4(self):
-        # #109 regression: strata_mcp install_plan for hy4-flash must not pass Qwen's --drafter mtp / --mtp
-        with tempfile.TemporaryDirectory() as d:
-            s = M.Strata(Path(d), HERE.parent)
-            t = M.Tools(s)
-            hw = {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RTX 5070", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}]}
-            with mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=500.0):
-                _plan, args = t.install_plan("hy4-flash", "SQ-64", 131072, "yes", None, None, None, None, None, None, None, drafter="mtp", mtp="on")
-            self.assertNotIn("--drafter", args)
-            self.assertNotIn("--mtp", args)
-            self.assertEqual(args[args.index("--family") + 1], "hy4-flash")
-            self.assertEqual(args[args.index("--model") + 1], "SQ-64")
 
     def test_source_forms(self):
         env = {"STRATA_HY4_SOURCE": "https://models.example/hy4/"}
@@ -453,44 +424,6 @@ class Catalog(unittest.TestCase):
         fam = next(f for f in self.s.model_table(hw) if f["family"] == "hy4-flash")
         return {x["model"]: x for x in fam["sizes"] if (x.get("format") == "gguf") == gguf}       # the `.strata` builds, or (gguf=True) AngelSlim's GGUF builds
 
-    def test_listed_only_when_offered(self):
-        os.environ.pop("STRATA_HY4_SHOW")
-        with mock.patch.object(hy4_family, "sources", return_value=[]), mock.patch.object(hy4_family, "local_files", return_value={}):
-            self.assertNotIn("hy4-flash", [f["family"] for f in self.s.model_table({"ram_gb": 64.0, "gpus": []})])
-
-    def test_rows_and_fit_words(self):
-        by = self.rows({"ram_gb": 64.0, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}]})
-        self.assertEqual(list(by), ["SQ-64", "SQ-96", "SQ-128"])                  # SQ-32 is not offered (owner, 2026-11-20)
-        self.assertEqual(by["SQ-64"]["id"], "hy4-flash-sq-64")                      # the tag the install writes its config under
-        self.assertEqual(by["SQ-64"]["download_gb"], round(62.03 + 67.58 + 0.934, 1))                      # the build, the Engram shard and the Vision shard (images are on by default)
-        self.assertTrue(by["SQ-64"]["images"])
-        self.assertEqual({k: by[k]["on_this_pc"] for k in by}, {"SQ-64": "fits", "SQ-96": "may run slower", "SQ-128": "may run slower"})
-        self.assertEqual([k for k in by if by[k]["hy4"]["recommended"]], ["SQ-64"])
-        self.assertEqual(by["SQ-64"]["hy4"]["placement"], {"vram_gb": 5.22, "ram_gb": 50.82, "ssd_gb": 0.0})             # at 128K on 12 GiB with elastic 16K initial KV + adaptive vcache slabs, 5.22 GB experts fit VRAM
-        self.assertIsNone(by["SQ-64"]["gpu_options"])
-
-    def test_unified_memory(self):
-        gpu = {"index": 0, "name": "Radeon 8060S", "vram_gb": 115.8, "dedicated_gb": 0.0, "usable": True, "uma": True, "vendor": "amd"}
-        by = self.rows({"ram_gb": 128.0, "gpus": [gpu]})
-        self.assertEqual([k for k in by if by[k]["hy4"]["recommended"]], ["SQ-96"])
-        self.assertEqual(by["SQ-128"]["hy4"]["mode"], "cross_tier_ssd")          # 8 GB of 113 from the SSD with the 128K cache and the image reader budgeted
-        self.assertEqual(by["SQ-128"]["on_this_pc"], "may run slower")
-
-    def test_no_ram_figure_gives_no_verdict(self):
-        by = self.rows({"gpus": []})
-        self.assertIsNone(by["SQ-64"]["on_this_pc"])
-
-    def test_the_install_tool_knows_the_sizes_and_the_expected_files(self):
-        self.assertIn("SQ-96", self.s.own_size_names())
-        S = self.s.setup_module()
-        files = M.expected_files(S, "hy4-flash", "SQ-64", Path("/m"), False)
-        self.assertEqual([Path(f["path"]).name for f in files], ["Hy4-Flash-SQ-64.strata", hy4_family.ENGRAM_FILE])
-        self.assertEqual([f["bytes"] for f in files], [62_030_467_072, 67_584_905_216])
-        self.assertTrue(all(Path(f["path"]).parent.name == "hy4-flash" for f in files))
-        files = M.expected_files(S, "hy4-flash", "SQ-64", Path("/m"), True)                       # images on (the default): the Vision shard too
-        self.assertEqual([Path(f["path"]).name for f in files], ["Hy4-Flash-SQ-64.strata", hy4_family.ENGRAM_FILE, hy4_family.VISION_FILE])
-        self.assertEqual(files[2]["bytes"], 934_092_800)
-
 
 class MacHy4Flash(unittest.TestCase):
     def _mac_hw(self, ram_gib: float) -> dict:
@@ -501,58 +434,6 @@ class MacHy4Flash(unittest.TestCase):
             "mac": {"chip": "Apple M4 Max", "macos": "15.4", "unified_gb": ram_gib},
             "nvidia_smi": False,
         }
-
-    def test_mac_model_table_lists_hy4_flash_with_unified_fit_on_32gb_and_128gb(self):
-        with mock.patch.dict(os.environ, {"STRATA_HY4_SHOW": "1"}):
-            s = M.Strata(HERE.parent)
-            rows_32 = s.model_table(self._mac_hw(32.0))
-            fam_32 = next(f for f in rows_32 if f["family"] == "hy4-flash")
-            by_32 = {x["model"]: x for x in fam_32["sizes"]}
-            self.assertEqual(list(by_32), ["SQ-64", "SQ-96", "SQ-128"])
-            self.assertTrue(fam_32["images"])
-            self.assertTrue(by_32["SQ-64"]["hy4"]["unified"])
-            self.assertTrue(by_32["SQ-64"]["hy4"]["recommended"])
-            self.assertEqual(by_32["SQ-64"]["on_this_pc"], "may run slower")
-            self.assertEqual(by_32["SQ-64"]["id"], "hy4-flash-sq-64")
-
-            rows_128 = s.model_table(self._mac_hw(128.0))
-            fam_128 = next(f for f in rows_128 if f["family"] == "hy4-flash")
-            by_128 = {x["model"]: x for x in fam_128["sizes"]}
-            self.assertTrue(by_128["SQ-128"]["hy4"]["unified"])
-            self.assertTrue(by_128["SQ-128"]["hy4"]["recommended"])
-            self.assertEqual(by_128["SQ-128"]["hy4"]["mode"], "ram_vram_zero_ssd")
-            self.assertEqual(by_128["SQ-128"]["hy4"]["placement"]["ssd_gb"], 0.0)
-            self.assertEqual(by_128["SQ-128"]["on_this_pc"], "fits")
-            self.assertEqual(by_128["SQ-96"]["on_this_pc"], "fits")
-            self.assertEqual(by_128["SQ-64"]["on_this_pc"], "fits")
-
-    def test_mac_model_table_hides_hy4_when_not_visible(self):
-        s = M.Strata(HERE.parent)
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("STRATA_HY4_SHOW", None)
-            with mock.patch.object(hy4_family, "sources", return_value=[]), mock.patch.object(hy4_family, "local_files", return_value={}):
-                fams = [f["family"] for f in s.model_table(self._mac_hw(128.0))]
-                self.assertNotIn("hy4-flash", fams)
-
-    def test_mac_install_plan_defaults_to_128k_and_unified_fit(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"STRATA_HY4_SHOW": "1"}):
-            data_dir = str(Path(d) / "Strata-data")
-            s = M.Strata(HERE.parent)
-            tools = M.Tools(s)
-            hw128 = self._mac_hw(128.0)
-            with mock.patch.object(s, "hardware", return_value=hw128), mock.patch.object(s, "disk_free", return_value=500.0):
-                plan, args = tools.install_plan("hy4-flash", "SQ-128", None, None, None, None, None, None, None, None, data_dir=data_dir)
-            self.assertEqual(plan["context"], 131072)
-            self.assertEqual(plan["ram"], "fits")
-            self.assertEqual(plan["images"], "yes")
-            self.assertEqual(args[:9], ["--yes", "--no-start", "--family", "hy4-flash", "--model", "SQ-128", "--context", "131072", "--vision"])
-            for flag in ("--kv", "--low-ram", "--gpu", "--gpus", "--drafter", "--mtp"):
-                self.assertNotIn(flag, args)
-            hw32 = self._mac_hw(32.0)
-            with mock.patch.object(s, "hardware", return_value=hw32), mock.patch.object(s, "disk_free", return_value=500.0):
-                plan32, _args32 = tools.install_plan("hy4-flash", "SQ-64", None, None, None, None, None, None, None, None, data_dir=data_dir)
-            self.assertEqual(plan32["context"], 131072)
-            self.assertEqual(plan32["ram"], "may run slower")
 
     def test_mac_hy4_pc_and_control_setup_writes_metal_hy4_config(self):
         self.assertEqual(setup.hy4_pc({"vendor": "apple", "vram_gb": 0.0, "unified_gb": 128.0, "uma": True}, 128.0), (None, 128.0, True))

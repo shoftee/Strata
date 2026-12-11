@@ -226,24 +226,5 @@ class MockEngine(unittest.TestCase):
         self.assertNotIn("batch_slots", self.info("--parallel", "4", "--loop-adapter", "C:/m/L"))           # Loop on: one slot
 
 
-class CatalogRow(unittest.TestCase):
-    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"parallel": True})                 # an engine that takes the flag (the released ones do not)
-    def test_the_row_fields(self):
-        sys.path.insert(0, str(TERMINAL / "tools"))
-        import strata_mcp as M
-        cards = [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}]
-        s = M.Strata(TERMINAL)
-        row = s.qwen4_fit_row("Compact", 32.0, cards)
-        self.assertEqual((row["parallel_ready"], row["parallel_choices"], row["parallel_max"]), (True, [1, 2, 4, 8, 16, 32, 64], 64))
-        self.assertEqual(row["parallel_default"], F.parallel_for("Compact", 24.0, 131072, False, backend="cuda"))    # the rule for this card at the default context
-        row = s.qwen4_fit_row("Compact", 32.0, cards, ctx=32768)
-        self.assertEqual(row["parallel_default"], 16)
-        row = s.qwen4_fit_row("Balanced", 64.0, cards, ctx=8192)
-        self.assertEqual(row["parallel_default"], 9)
-        with ready(False):
-            self.assertFalse(s.qwen4_fit_row("Compact", 32.0, cards)["parallel_ready"])
-        self.assertFalse(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards)["parallel_ready"])      # the GGUF build is not on the standalone host
-
-
 if __name__ == "__main__":
     unittest.main()

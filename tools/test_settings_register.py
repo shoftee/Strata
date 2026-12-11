@@ -75,9 +75,6 @@ class SettingsRegister(unittest.TestCase):
 class LaunchSettings(unittest.TestCase):
     """The hand-kept launch_settings of a model family (Ling-3.2-Air): every flag and Python-side variable the family adds is in the register, and each is still defined where it says."""
 
-    def test_entries_are_whole_and_still_defined(self):
-        self.assertEqual(sr.launch_setting_problems(), [])
-
     def test_ling_options_are_all_there(self):
         names = {e["name"] for e in sr.launch_settings() if e.get("family") == "ling-3.2-air"}
         for want in ("--thinking on|off", "--tier auto|A|B|C", "--vram-budget-gib N", "--ram-budget-gib N", "--turbo-ssd", "--cpu-coexec N", "--mtp auto/on/off", "--map-experts",

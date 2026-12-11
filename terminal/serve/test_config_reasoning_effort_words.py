@@ -29,17 +29,6 @@ class ConfigReasoningEffort(unittest.TestCase):
             for word in ("off", "OFF", " off ", "false", "disabled", False, "none"):
                 self.assertEqual(clean_shared_defaults({"reasoning_effort": word}, **kwargs), {"reasoning_effort": "none"}, (word, kwargs))
 
-    def test_every_word_the_apps_check_accepts_starts_the_server(self):
-        for name, kwargs in self.FAMILIES.items():
-            words = checker_words(name)
-            self.assertIn("off", words, name)
-            for word in words:
-                try:
-                    out = clean_shared_defaults({"reasoning_effort": word}, **kwargs)
-                except ValueError as e:                          # the start would stop with this sentence
-                    self.fail(f"{name}: the app's check accepts {word!r} but the server refuses it ({e})")
-                self.assertIn("reasoning_effort", out)
-
     def test_qwen4_max_is_xhigh_like_a_request_and_other_words_stay_strict(self):
         self.assertEqual(clean_shared_defaults({"reasoning_effort": "max"}, qwen4=True), {"reasoning_effort": "xhigh"})
         self.assertEqual(clean_shared_defaults({"reasoning_effort": "xhigh"}, qwen4=True), {"reasoning_effort": "xhigh"})

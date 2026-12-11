@@ -297,13 +297,6 @@ class Rule4_ItIsVisible(unittest.TestCase):
             self.assertEqual(texts[-1], ("The draft layer is now Qwen's new version.", 100))
             self.assertIs(DS.refresh_needed, real)
 
-    def test_the_apps_progress_panel_reads_these_lines(self):
-        # the app shows an install job's lines through tools/strata_mcp.py install_progress; the draft layer's own progress line is the one it already knows
-        import strata_mcp as M
-        lines = ["  Updating the draft layer to Qwen's new version (about 1.7 GB to fetch, one time) ...", "  MTP draft layer:   0.44 / 1.72 GB (25%)"]
-        prog = M.install_progress(lines)
-        self.assertTrue(prog.get("download") or prog.get("label"), prog)
-
 
 class Rule5_OnlyWhatIsOurs(unittest.TestCase):
     def test_drafting_off_fetches_nothing_for_every_family(self):

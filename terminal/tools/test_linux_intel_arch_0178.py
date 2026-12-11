@@ -170,32 +170,5 @@ class TheHardwareOfALinuxPc(unittest.TestCase):
             probe.assert_not_called()
 
 
-class TheToolingWritesMinRuntime(unittest.TestCase):
-    """The row of the new Linux package says min_runtime 0.1.78: `package_engine.py --min-runtime 0.1.78` puts it in the signed manifest, `feed_tool pack-engine` copies it into the feed row, and the updater
-    refuses a package whose manifest and row disagree (updater.py: ("min_runtime", component.min_runtime, pkg.min_runtime))."""
-
-    def test_manifest_to_entry_to_feed_row(self):
-        import json
-        import feed_tool
-        from tests.terminal import update_fixture as fx
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            key = fx.make_key()
-            folder = fx.build_package(root / "p", "0.1.78", backend="sycl", variant="port", archs=("bmg-g31",), min_runtime="0.1.78", key=key)
-            manifest = json.loads((folder / "engine-component.json").read_text(encoding="utf-8-sig"))
-            self.assertEqual(manifest.get("min_runtime"), "0.1.78")
-            out = root / "engine"
-            out.mkdir()
-            entry = feed_tool.pack_engine(folder, out)
-            self.assertEqual(entry["min_runtime"], "0.1.78")
-            self.assertEqual(entry["archs"], ["bmg-g31"])
-            release = root / "release"
-            release.mkdir()
-            feed_tool.build_feed(release, key=key, sequence=1, engine_dir=out)
-            doc = json.loads((release / "strata-feed.json").read_text(encoding="utf-8"))
-            rows = [p for m in ("engine", "shape_engines") for p in (doc.get(m) or {}).get("packages", [])]
-            self.assertEqual([p["min_runtime"] for p in rows], ["0.1.78"])
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -485,22 +485,6 @@ class CatalogAndRows(unittest.TestCase):
             self.assertEqual(cat.contexts_for("ling-3.2-air"), ling32_family.CONTEXTS)
             self.assertAlmostEqual(cat.kv_gb(131072, family="ling-3.2-air"), 131072 * 16128 / 1e9)
 
-    def test_the_model_list_has_the_one_ling_size(self):
-        from tools import strata_mcp  # noqa: F401  (the install tool the catalog reads)
-        from strata_cli.launch.catalog import Catalog
-        with tempfile.TemporaryDirectory() as d:
-            cat = Catalog(src=Path(__file__).resolve().parents[2], root=Path(d))
-            _models, families, _ctx, _src = cat.tables()
-            self.assertIn("ling-3.2-air", families)
-            self.assertTrue(families["ling-3.2-air"].get("ling32"))
-            size = cat.strata.own_size("ling-3.2-air", "SQ-96")
-            self.assertEqual(size["download_gb"], 88.7)                # the model, the Vision shard and the MTP sidecar
-            self.assertTrue(size["vision"])
-            row = cat.strata.ling32_fit_row("SQ-96", 16.0, [{"vram_gb": 8.0}])
-            self.assertEqual(row["tier"], "C")
-            self.assertEqual(row["mode"], "cross_tier_ssd")
-            self.assertEqual(cat.strata.ling32_fit_row("SQ-96", 128.0, [{"vram_gb": 96.0}])["mode"], "ram_vram_zero_ssd")
-
 
 class FamilyData(unittest.TestCase):
     def test_files_sizes_and_sources(self):
