@@ -111,11 +111,17 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run, arch)
 
             # Pre-Turing NVIDIA (V100 sm_70) and AMD/Metal backends are never offered
-            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("hip", "gfx1151"), ("metal", "apple")):
+            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("metal", "apple")):
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True).can_run, (be, arch))
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False).can_run, (be, arch))
                 self.assertFalse(qwen4_family.dflash2_ready("Compact", be, [arch]), (be, arch))
                 self.assertFalse(qwen4_family.dflash2_ready("UD-Q4_K_XL", be, [arch]), (be, arch))
+
+            # Strix Halo (hip gfx1151) is let through when the engine binary carries the Qwen4 DFlash2 loader; not in the tested set, so "untested"
+            sup_halo = drafting.qwen4_hardware_support("hip", ["gfx1151"], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False)
+            self.assertTrue(sup_halo.can_run)
+            self.assertEqual(sup_halo.level, "untested")
+            self.assertFalse(drafting.qwen4_hardware_support("hip", ["gfx1151"], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run)
 
             # Capable hardware with older binaries lacking Qwen4 DFlash2 capability -> not offered
             self.assertFalse(drafting.qwen4_hardware_support("cuda", ["sm_120"], "qwen4-35b-a3b-compact", engine=q4_old, strata_tier=True).can_run)
