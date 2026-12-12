@@ -997,11 +997,18 @@ def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
     return sm is not None and sm >= 75
 
 
+#: The HIP `strata` engine carries the same Qwen4 DF2P loader and `--draft-tap` as the CUDA one (engine/src/kernels/cuda/dflash2.cu builds for
+#: both, with the gfx11 WMMA attention), so DFlash2 chosen by name is let through on Strix Halo. Auto stays MTP.
+QWEN4_HIP_ARCHS = ("gfx1151",)
+
+
 def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
-    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+ or Intel Arc SYCL (gated by binary capability probe)."""
+    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+, Intel Arc SYCL, or HIP on Strix Halo; the binary capability probe still decides."""
     be = str(backend or "").strip().lower()
     if be == "sycl":
         return True
+    if be == "hip":
+        return first_arch(archs) in QWEN4_HIP_ARCHS
     return qwen4_cuda_arch_ok(be, archs)
 
 
